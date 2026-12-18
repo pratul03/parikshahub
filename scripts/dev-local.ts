@@ -31,15 +31,15 @@ process.on('SIGTERM', shutdown);
 
 async function main() {
   console.log('Starting ParikshaHub local stack...');
-  startProc('simulators', 'npx', ['tsx', 'services/simulators/src/index.ts']);
-  startProc('app-svc', 'npx', ['tsx', 'services/application-service/src/index.ts']);
-  startProc('alloc-svc', 'npx', ['tsx', 'services/allocation-service/src/index.ts']);
-  startProc('admit-worker-1', 'npx', ['tsx', 'services/allocation-service/src/worker.ts']);
-  startProc('scoring-svc', 'npx', ['tsx', 'services/scoring-service/src/index.ts']);
-  startProc('scoring-worker-1', 'npx', ['tsx', 'services/scoring-service/src/worker.ts']);
-  startProc('notif-svc', 'npx', ['tsx', 'services/notification-service/src/index.ts']);
-  startProc('read-svc', 'npx', ['tsx', 'services/read-model-service/src/index.ts']);
-  startProc('web', 'npm', ['run', 'dev', '-w', 'apps/web']);
+  startProc('simulators', 'pnpm', ['exec', 'tsx', 'services/simulators/src/index.ts']);
+  startProc('app-svc', 'pnpm', ['exec', 'tsx', 'services/application-service/src/index.ts']);
+  startProc('alloc-svc', 'pnpm', ['exec', 'tsx', 'services/allocation-service/src/index.ts']);
+  startProc('admit-worker-1', 'pnpm', ['exec', 'tsx', 'services/allocation-service/src/worker.ts']);
+  startProc('scoring-svc', 'pnpm', ['exec', 'tsx', 'services/scoring-service/src/index.ts']);
+  startProc('scoring-worker-1', 'pnpm', ['exec', 'tsx', 'services/scoring-service/src/worker.ts']);
+  startProc('notif-svc', 'pnpm', ['exec', 'tsx', 'services/notification-service/src/index.ts']);
+  startProc('read-svc', 'pnpm', ['exec', 'tsx', 'services/read-model-service/src/index.ts']);
+  startProc('web', 'pnpm', ['--filter', '@parikshahub/web', 'dev']);
 
   await seedDemoData();
   console.log('\nParikshaHub is live!');

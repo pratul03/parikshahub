@@ -1,14 +1,14 @@
 # Operations Document
 
 ## 1. Local / Containerized Setup
-The platform runs via `docker compose up --build` (or `npm run dev:local` natively) with:
+The platform runs via `docker compose up --build` (or `pnpm dev:local` natively) with:
 - PostgreSQL 16/18 (5 isolated schemas: `app_svc`, `alloc_svc`, `scoring_svc`, `notif_svc`, `read_svc`)
 - Redis 7 (Streams event broker, BullMQ queues, Virtual Clock, read-model cache)
 - MinIO / Local S3 (photos, scan batches, admit card PDFs)
 - 5 Express/TypeScript services + standalone scalable `admit-worker` and `scoring-worker` + `simulators` + React/Vite UI
 
 ## 2. Scaled-Down Load Test Results (Observed Locally)
-Executed `npm run load-test` against `read-model-service` (`/results/:candidateId`, backed by Redis cache + PostgreSQL `read_svc.result_views`) on Apple Silicon Mac:
+Executed `pnpm load-test` against `read-model-service` (`/results/:candidateId`, backed by Redis cache + PostgreSQL `read_svc.result_views`) on Apple Silicon Mac:
 
 | Concurrency | Total Requests | Elapsed (s) | Throughput (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Errors |
 |---|---|---|---|---|---|---|---|

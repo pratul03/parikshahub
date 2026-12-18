@@ -1,7 +1,8 @@
 FROM node:22-alpine
 WORKDIR /app
+RUN corepack enable
 COPY apps/web/package.json ./
-RUN npm install
+RUN pnpm install
 COPY apps/web/ ./
 EXPOSE 3000
-CMD ["npm", "run", "dev"]
+CMD ["pnpm", "dev"]

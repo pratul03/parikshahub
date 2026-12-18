@@ -37,7 +37,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.backend
-    command: ["npx", "tsx", "scripts/migrate.ts"]
+    command: ["pnpm", "exec", "tsx", "scripts/migrate.ts"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
     depends_on:
@@ -165,7 +165,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.backend
-    command: ["npx", "tsx", "scripts/seed.ts"]
+    command: ["pnpm", "exec", "tsx", "scripts/seed.ts"]
     environment:
       APPLICATION_SERVICE_URL: http://application-service:4001
       ALLOCATION_SERVICE_URL: http://allocation-service:4002

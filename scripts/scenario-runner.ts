@@ -182,7 +182,7 @@ async function runScenarios() {
   if (TARGET === 'all' || TARGET === '4' || TARGET === '6') {
     await fetch(`${config.services.allocation}/admit-cards/generate`, { method: 'POST' });
     // Spawn a temporary extra admit worker and kill it mid-run
-    const tempWorker = spawn('npx', ['tsx', 'services/allocation-service/src/worker.ts'], { stdio: 'ignore' });
+    const tempWorker = spawn('pnpm', ['exec', 'tsx', 'services/allocation-service/src/worker.ts'], { stdio: 'ignore' });
     await sleep(250);
     tempWorker.kill('SIGKILL');
 
@@ -370,7 +370,7 @@ async function runScenarios() {
       '4': ['D'],
       '5': ['A'],
     };
-    const tempScoringWorker = spawn('npx', ['tsx', 'services/scoring-service/src/worker.ts'], { stdio: 'ignore' });
+    const tempScoringWorker = spawn('pnpm', ['exec', 'tsx', 'services/scoring-service/src/worker.ts'], { stdio: 'ignore' });
     await fetch(`${config.services.scoring}/answer-keys`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

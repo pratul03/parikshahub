@@ -70,24 +70,24 @@ flowchart LR
 
 | # | Scenario | Status | Verification |
 |---|---|---|---|
-| 1 | Payment timeout + duplicate callback | **PASS** | `npm run scenario -- --scenario=1` |
-| 2 | Deterministic allocation & re-run | **PASS** | `npm run scenario -- --scenario=2` + `tests/invariants.test.ts` |
-| 3 | Centre cancellation (displaced only, QR invalid) | **PASS** | `npm run scenario -- --scenario=3` |
-| 4 | Admit card worker killed mid-run | **PASS** | `npm run scenario -- --scenario=4` (SIGKILLs live worker) |
-| 5 | Photo update priority regeneration | **PASS** | `npm run scenario -- --scenario=5` |
-| 6 | Concurrent admit card status reads | **PASS** | `npm run scenario -- --scenario=6` |
-| 7 | Resumable chunked scan upload + dup batch | **PASS** | `npm run scenario -- --scenario=7` |
-| 8 | Unreadable sheets -> human review queue | **PASS** | `npm run scenario -- --scenario=8` |
-| 9 | Objections & idempotent refunds | **PASS** | `npm run scenario -- --scenario=9` |
-| 10 | Revised key (multi-answer + dropped Q) | **PASS** | `npm run scenario -- --scenario=10` |
-| 11 | Scoring worker crash mid-rescoring | **PASS** | `npm run scenario -- --scenario=11` (SIGKILLs live worker) |
-| 12 | Atomic publication gate + read isolation | **PASS** | `npm run scenario -- --scenario=12` |
-| 13 | 100/s SMS + 2% silent drop -> WhatsApp | **PASS** | `npm run scenario -- --scenario=13` |
-| 14 | Post-pub normalisation fix + down dept | **PASS** | `npm run scenario -- --scenario=14` |
-| 15 | Late out-of-order attendance flags absent | **PASS** | `npm run scenario -- --scenario=15` |
-| 16 | Corrupt sheet poison-pill isolation | **PASS** | `npm run scenario -- --scenario=16` |
-| 17 | Event versioning v1 & v2 side-by-side | **PASS** | `npm run scenario -- --scenario=17` + unit test |
-| 18 | Delete & rebuild merit list from history | **PASS** | `npm run scenario -- --scenario=18` |
+| 1 | Payment timeout + duplicate callback | **PASS** | `pnpm scenario -- --scenario=1` |
+| 2 | Deterministic allocation & re-run | **PASS** | `pnpm scenario -- --scenario=2` + `tests/invariants.test.ts` |
+| 3 | Centre cancellation (displaced only, QR invalid) | **PASS** | `pnpm scenario -- --scenario=3` |
+| 4 | Admit card worker killed mid-run | **PASS** | `pnpm scenario -- --scenario=4` (SIGKILLs live worker) |
+| 5 | Photo update priority regeneration | **PASS** | `pnpm scenario -- --scenario=5` |
+| 6 | Concurrent admit card status reads | **PASS** | `pnpm scenario -- --scenario=6` |
+| 7 | Resumable chunked scan upload + dup batch | **PASS** | `pnpm scenario -- --scenario=7` |
+| 8 | Unreadable sheets -> human review queue | **PASS** | `pnpm scenario -- --scenario=8` |
+| 9 | Objections & idempotent refunds | **PASS** | `pnpm scenario -- --scenario=9` |
+| 10 | Revised key (multi-answer + dropped Q) | **PASS** | `pnpm scenario -- --scenario=10` |
+| 11 | Scoring worker crash mid-rescoring | **PASS** | `pnpm scenario -- --scenario=11` (SIGKILLs live worker) |
+| 12 | Atomic publication gate + read isolation | **PASS** | `pnpm scenario -- --scenario=12` |
+| 13 | 100/s SMS + 2% silent drop -> WhatsApp | **PASS** | `pnpm scenario -- --scenario=13` |
+| 14 | Post-pub normalisation fix + down dept | **PASS** | `pnpm scenario -- --scenario=14` |
+| 15 | Late out-of-order attendance flags absent | **PASS** | `pnpm scenario -- --scenario=15` |
+| 16 | Corrupt sheet poison-pill isolation | **PASS** | `pnpm scenario -- --scenario=16` |
+| 17 | Event versioning v1 & v2 side-by-side | **PASS** | `pnpm scenario -- --scenario=17` + unit test |
+| 18 | Delete & rebuild merit list from history | **PASS** | `pnpm scenario -- --scenario=18` |
 
 ## 7. Known Bugs & Limitations
 - **Demo auth headers**: Candidate access control (`x-role`, `x-user-id`) uses request headers for local/scenario testing rather than full JWT/session cookies.
@@ -95,4 +95,4 @@ flowchart LR
 - **Single-node Redis/Postgres**: Local tests run against a single Postgres and Redis instance; full 9-lakh scale requires connection pooling (PgBouncer) and read replicas as detailed in `docs/operations.md`.
 
 ## 8. AI Usage & Verification
-AI coding assistance was used to scaffold service boilerplate, SQL migrations, and documentation. Every invariant, SQL constraint, concurrency lock (`FOR UPDATE`, `pg_advisory_xact_lock`), scoring/normalisation formula, and failure scenario was verified by running `npm test`, `npm run scenario -- --seed=42 --scenario=all`, and `npm run load-test` against the live local stack.
+AI coding assistance was used to scaffold service boilerplate, SQL migrations, and documentation. Every invariant, SQL constraint, concurrency lock (`FOR UPDATE`, `pg_advisory_xact_lock`), scoring/normalisation formula, and failure scenario was verified by running `pnpm test`, `pnpm scenario -- --seed=42 --scenario=all`, and `pnpm load-test` against the live local stack.

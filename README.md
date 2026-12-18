@@ -11,28 +11,28 @@ docker compose up --build
 ```
 This starts PostgreSQL, Redis, MinIO (S3), all 5 domain services, workers, fault-injectable simulators, database migrations, demo seed data, and the React frontend at `http://localhost:3000`.
 
-### Option B: Local Runtime (Node.js 22+, PostgreSQL, Redis)
+### Option B: Local Runtime (Node.js 22+, pnpm, PostgreSQL, Redis)
 ```bash
-npm install
-npm run migrate
-npm run dev:local
+pnpm install
+pnpm migrate
+pnpm dev:local
 ```
 
 ## Running Tests, Scenario Runner, and Load Test
 
 - **Unit & Property-Based Invariant Tests**:
   ```bash
-  npm test
+  pnpm test
   ```
 - **End-to-End Scenario Runner (all 18 scenarios, repeatable from seed)**:
   ```bash
-  npm run scenario -- --seed=42 --scenario=all
+  pnpm scenario -- --seed=42 --scenario=all
   # Or a single scenario:
-  npm run scenario -- --seed=42 --scenario=4
+  pnpm scenario -- --seed=42 --scenario=4
   ```
-- **Scaled-Down Result Lookup Load Test** (run after `npm run scenario` populates published results):
+- **Scaled-Down Result Lookup Load Test** (run after `pnpm scenario` populates published results):
   ```bash
-  npm run load-test
+  pnpm load-test
   ```
 
 ## Scaling Workers Independently
@@ -42,8 +42,8 @@ docker compose up -d --scale admit-worker=3 --scale scoring-worker=4
 ```
 Locally, start additional worker processes in separate terminals:
 ```bash
-npx tsx services/allocation-service/src/worker.ts
-npx tsx services/scoring-service/src/worker.ts
+pnpm exec tsx services/allocation-service/src/worker.ts
+pnpm exec tsx services/scoring-service/src/worker.ts
 ```
 
 ## Demo Logins / Roles

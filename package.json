@@ -2,13 +2,8 @@
   "name": "parikshahub",
   "version": "1.0.0",
   "private": true,
-  "workspaces": [
-    "packages/*",
-    "services/*",
-    "apps/*"
-  ],
   "scripts": {
-    "build": "npm run build --workspaces --if-present",
+    "build": "pnpm -r --if-present build",
     "migrate": "tsx scripts/migrate.ts",
     "seed": "tsx scripts/seed.ts",
     "dev:local": "tsx scripts/dev-local.ts",
