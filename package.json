@@ -1,0 +1,24 @@
+{
+  "name": "parikshahub",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "services/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "migrate": "tsx scripts/migrate.ts",
+    "seed": "tsx scripts/seed.ts",
+    "dev:local": "tsx scripts/dev-local.ts",
+    "test": "tsx --test tests/**/*.test.ts",
+    "scenario": "tsx scripts/scenario-runner.ts",
+    "load-test": "tsx scripts/load-test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
