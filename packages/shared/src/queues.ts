@@ -48,20 +48,20 @@ export async function enqueueJob<T extends Record<string, unknown>>(
   );
 }
 
-export function createManagedWorker<T extends { correlationId?: string }>(
+export function createManagedWorker<T extends Record<string, unknown>>(
   queueName: string,
   serviceName: string,
-  processor: Processor<T>,
+  processor: Processor<T & { correlationId?: string }>,
   extraOpts?: Omit<WorkerOptions, 'connection'>
 ) {
   const connection = createRedisClient();
   const dlqQueue = createQueue(`${queueName}-dlq`);
   const logger = createLogger(serviceName);
 
-  const worker = new Worker<T>(
+  const worker = new Worker<T & { correlationId?: string }>(
     queueName,
     async (job) => {
-      const correlationId = job.data?.correlationId || 'no-correlation-id';
+      const correlationId = (job.data?.correlationId as string) || 'no-correlation-id';
       return runWithCorrelationId(correlationId, async () => {
         await recordTraceStep(correlationId, {
           service: serviceName,
