@@ -1,5 +1,5 @@
 export default async function handler(req: any, res: any) {
-  const backendUrl = process.env.BACKEND_URL;
+  const backendUrl = process.env.BACKEND_URL || process.env.VITE_BACKEND_URL;
   if (!backendUrl) {
     return res.status(500).json({ error: 'BACKEND_URL environment variable is not configured in Vercel' });
   }
