@@ -159,6 +159,21 @@ CREATE TABLE IF NOT EXISTS alloc_svc.centres (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS alloc_svc.eligible_candidates (
+  candidate_id UUID PRIMARY KEY,
+  roll_number TEXT NOT NULL,
+  name TEXT NOT NULL,
+  photo_key TEXT NOT NULL,
+  photo_version INT NOT NULL DEFAULT 1,
+  pref_district_1 TEXT NOT NULL,
+  pref_district_2 TEXT NOT NULL,
+  pref_district_3 TEXT NOT NULL,
+  needs_ground_floor BOOLEAN NOT NULL DEFAULT FALSE,
+  needs_scribe BOOLEAN NOT NULL DEFAULT FALSE,
+  is_eligible BOOLEAN NOT NULL DEFAULT FALSE,
+  applied_at TIMESTAMPTZ NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS alloc_svc.shifts (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -210,6 +225,13 @@ CREATE TABLE IF NOT EXISTS alloc_svc.admit_cards (
 );
 
 -- ==================== SCORING SERVICE (scoring_svc) ====================
+CREATE TABLE IF NOT EXISTS scoring_svc.candidate_info (
+  candidate_id UUID PRIMARY KEY,
+  roll_number TEXT NOT NULL,
+  name TEXT NOT NULL,
+  dob DATE NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS scoring_svc.scan_batches (
   id UUID PRIMARY KEY,
   hub_id TEXT NOT NULL,
@@ -333,6 +355,13 @@ CREATE TABLE IF NOT EXISTS scoring_svc.merit_history (
 );
 
 -- ==================== NOTIFICATION SERVICE (notif_svc) ====================
+CREATE TABLE IF NOT EXISTS notif_svc.candidate_contacts (
+  candidate_id UUID PRIMARY KEY,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL,
+  phone TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS notif_svc.notifications (
   id UUID PRIMARY KEY,
   candidate_id UUID NOT NULL,

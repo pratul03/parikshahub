@@ -6,5 +6,6 @@ dist/
 .DS_Store
 coverage/
 scratch/
+.local-s3/
 *.pdf
 !docs/*.pdf
