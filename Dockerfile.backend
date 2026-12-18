@@ -11,7 +11,7 @@ COPY services/notification-service/package.json services/notification-service/
 COPY services/read-model-service/package.json services/read-model-service/
 COPY services/simulators/package.json services/simulators/
 
-RUN pnpm install --frozen-lockfile
+RUN pnpm install --frozen-lockfile --dangerously-allow-all-builds
 
 COPY packages/ packages/
 COPY services/ services/
