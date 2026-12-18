@@ -1,0 +1,191 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: parikshahub
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    command: ["npx", "tsx", "scripts/migrate.ts"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  simulators:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    command: ["node", "services/simulators/dist/index.js"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      SCORING_SERVICE_URL: http://scoring-service:4003
+    ports:
+      - "4006:4006"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  application-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    command: ["node", "services/application-service/dist/index.js"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+      SIMULATORS_URL: http://simulators:4006
+    ports:
+      - "4001:4001"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  allocation-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    command: ["node", "services/allocation-service/dist/index.js"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+    ports:
+      - "4002:4002"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  admit-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    command: ["node", "services/allocation-service/dist/worker.js"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  scoring-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    command: ["node", "services/scoring-service/dist/index.js"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+    ports:
+      - "4003:4003"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  scoring-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    command: ["node", "services/scoring-service/dist/worker.js"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    command: ["node", "services/notification-service/dist/index.js"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      SIMULATORS_URL: http://simulators:4006
+    ports:
+      - "4004:4004"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  read-model-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    command: ["node", "services/read-model-service/dist/index.js"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+    ports:
+      - "4005:4005"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  seed:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    command: ["npx", "tsx", "scripts/seed.ts"]
+    environment:
+      APPLICATION_SERVICE_URL: http://application-service:4001
+      ALLOCATION_SERVICE_URL: http://allocation-service:4002
+      SCORING_SERVICE_URL: http://scoring-service:4003
+    depends_on:
+      application-service:
+        condition: service_started
+      allocation-service:
+        condition: service_started
+      scoring-service:
+        condition: service_started
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    ports:
+      - "3000:3000"
+    depends_on:
+      - application-service
+      - allocation-service
+      - scoring-service
+      - read-model-service
