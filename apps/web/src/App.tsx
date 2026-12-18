@@ -14,7 +14,7 @@ const API = {
   sim: import.meta.env.VITE_SIM_URL || (isProxied ? '/api/sim' : `http://${host}:4006`),
 };
 
-type Role = 'candidate' | 'controller' | 'admin' | 'helpdesk';
+type Role = 'controller' | 'admin' | 'candidate' | 'helpdesk';
 
 export default function App() {
   const [role, setRole] = useState<Role>('controller');
@@ -31,6 +31,7 @@ export default function App() {
   const [qrResult, setQrResult] = useState<any>(null);
   const [traceId, setTraceId] = useState('');
   const [traceSteps, setTraceSteps] = useState<any[]>([]);
+  const [busy, setBusy] = useState<string | null>(null);
   const [log, setLog] = useState<string>('');
 
   const appendLog = (msg: string) => setLog((prev) => `[${new Date().toLocaleTimeString()}] ${msg}\n` + prev);
@@ -75,353 +76,582 @@ export default function App() {
     if (selectedCandidateId) void loadCandidateViews(selectedCandidateId);
   }, [selectedCandidateId]);
 
-  const cardStyle: React.CSSProperties = {
-    background: '#fff',
-    border: '1px solid #e2e8f0',
-    borderRadius: 8,
-    padding: 16,
-    marginBottom: 16,
-  };
-  const btnStyle: React.CSSProperties = {
-    padding: '8px 12px',
-    borderRadius: 6,
-    border: '1px solid #cbd5e1',
-    background: '#0f172a',
-    color: '#fff',
-    cursor: 'pointer',
-    marginRight: 8,
-    marginBottom: 6,
-  };
+  const selectedCandidate = candidates.find((c) => c.id === selectedCandidateId);
+  const openReviewCount = reviewItems.filter((i) => i.status === 'OPEN').length;
+  const activeCentres = centres.filter((c) => !c.is_cancelled).length;
+
+  async function runAction(label: string, fn: () => Promise<void>) {
+    setBusy(label);
+    try {
+      await fn();
+    } catch (e: any) {
+      appendLog(`${label} failed: ${e.message}`);
+    } finally {
+      setBusy(null);
+    }
+  }
 
   return (
-    <div style={{ maxWidth: 1120, margin: '0 auto', padding: 20 }}>
-      <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-        <div>
-          <h1 style={{ margin: 0, fontSize: 22 }}>ParikshaHub — Saptagiri State Recruitment Board</h1>
-          <div style={{ fontSize: 13, color: '#475569' }}>
-            Virtual Clock: <code>{virtualNow || 'loading...'}</code>
+    <div>
+      <header className="topbar">
+        <div className="topbar-inner">
+          <div className="brand">
+            <div className="brand-badge">PH</div>
+            <div>
+              <h1>ParikshaHub</h1>
+              <div className="brand-sub">Saptagiri State Recruitment Board · Exam Operations & Candidate Portal</div>
+            </div>
           </div>
-        </div>
-        <div>
-          <label style={{ fontSize: 13, marginRight: 8 }}>Demo Role:</label>
-          <select value={role} onChange={(e) => setRole(e.target.value as Role)} style={{ padding: 6 }}>
-            <option value="controller">Controller of Exams</option>
-            <option value="admin">Admin / Expert</option>
-            <option value="candidate">Candidate</option>
-            <option value="helpdesk">Helpdesk</option>
-          </select>
-          <button onClick={() => void refreshAll()} style={{ ...btnStyle, marginLeft: 8, background: '#334155' }}>
-            Refresh
-          </button>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
+            <div className="clock-pill" title="System Virtual Clock">
+              Clock: {virtualNow ? new Date(virtualNow).toLocaleString() : 'loading...'}
+            </div>
+            <select
+              className="select"
+              value={role}
+              onChange={(e) => setRole(e.target.value as Role)}
+              style={{ background: '#1e293b', color: '#fff', borderColor: '#334155' }}
+            >
+              <option value="controller">Role: Controller</option>
+              <option value="admin">Role: Admin / Expert</option>
+              <option value="candidate">Role: Candidate</option>
+              <option value="helpdesk">Role: Helpdesk</option>
+            </select>
+            <button className="btn btn-secondary btn-sm" onClick={() => void refreshAll()}>
+              Refresh
+            </button>
+          </div>
         </div>
       </header>
 
-      <nav style={{ marginBottom: 16, display: 'flex', gap: 8 }}>
-        {[
-          ['ops', 'Operations & Simulators'],
-          ['candidate', 'Candidate Portal'],
-          ['review', `Human Review Queue (${reviewItems.filter((i) => i.status === 'OPEN').length})`],
-          ['qr', 'QR Verification'],
-          ['trace', 'Trace Inspector'],
-        ].map(([id, label]) => (
-          <button
-            key={id}
-            onClick={() => setTab(id as any)}
-            style={{
-              ...btnStyle,
-              background: tab === id ? '#2563eb' : '#e2e8f0',
-              color: tab === id ? '#fff' : '#0f172a',
-              border: 'none',
-            }}
-          >
-            {label}
-          </button>
-        ))}
-      </nav>
-
-      {tab === 'ops' && (
-        <div>
-          <div style={cardStyle}>
-            <h2 style={{ marginTop: 0, fontSize: 17 }}>Exam Lifecycle Actions</h2>
-            <button
-              style={btnStyle}
-              onClick={async () => {
-                const r = await fetch(`${API.alloc}/allocations/run`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({}),
-                }).then((x) => x.json());
-                appendLog(`Allocation run: ${JSON.stringify(r)}`);
-                void refreshAll();
-              }}
-            >
-              Run Deterministic Allocation
-            </button>
-            <button
-              style={btnStyle}
-              onClick={async () => {
-                const r = await fetch(`${API.alloc}/admit-cards/generate`, { method: 'POST' }).then((x) => x.json());
-                appendLog(`Admit card batch: ${JSON.stringify(r)}`);
-              }}
-            >
-              Generate Admit Cards (Bulk)
-            </button>
-            <button
-              style={btnStyle}
-              onClick={async () => {
-                const r = await fetch(`${API.scoring}/normalisation/run`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ reason: 'Manual console run' }),
-                }).then((x) => x.json());
-                appendLog(`Normalisation: ${JSON.stringify(r)}`);
-              }}
-            >
-              Run Normalisation
-            </button>
-            <button
-              style={btnStyle}
-              onClick={async () => {
-                const r = await fetch(`${API.scoring}/results/publish`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ reason: 'Console publication' }),
-                }).then((x) => x.json());
-                appendLog(`Publish results: ${JSON.stringify(r)}`);
-              }}
-            >
-              Publish Results
-            </button>
-            <button
-              style={{ ...btnStyle, background: '#059669' }}
-              onClick={async () => {
-                const r = await fetch(`${API.app}/clock`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ advanceMs: 3600 * 1000 }),
-                }).then((x) => x.json());
-                setVirtualNow(r.virtualNow);
-                appendLog(`Clock +1h -> ${r.virtualNow}`);
-              }}
-            >
-              Advance Clock +1h
-            </button>
+      <main className="container">
+        <div className="stats-row">
+          <div className="stat-card">
+            <div className="stat-label">Registered Candidates</div>
+            <div className="stat-value">{candidates.length}</div>
           </div>
-
-          <div style={cardStyle}>
-            <h2 style={{ marginTop: 0, fontSize: 17 }}>Centres ({centres.length})</h2>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-              <thead>
-                <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
-                  <th>ID</th>
-                  <th>District</th>
-                  <th>Name</th>
-                  <th>Seats (GF)</th>
-                  <th>Status</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {centres.map((c) => (
-                  <tr key={c.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                    <td>{c.id}</td>
-                    <td>{c.district}</td>
-                    <td>{c.name}</td>
-                    <td>
-                      {c.total_seats} ({c.ground_floor_seats})
-                    </td>
-                    <td>{c.is_cancelled ? 'CANCELLED' : 'ACTIVE'}</td>
-                    <td>
-                      {!c.is_cancelled && (
-                        <button
-                          style={{ ...btnStyle, padding: '4px 8px', background: '#dc2626' }}
-                          onClick={async () => {
-                            const r = await fetch(`${API.alloc}/centres/${c.id}/cancel`, { method: 'POST' }).then((x) =>
-                              x.json()
-                            );
-                            appendLog(`Cancelled ${c.id}: ${JSON.stringify(r)}`);
-                            void refreshAll();
-                          }}
-                        >
-                          Cancel Centre
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          <div style={cardStyle}>
-            <h2 style={{ marginTop: 0, fontSize: 17 }}>Simulator Fault Switches</h2>
-            <label style={{ display: 'block', marginBottom: 8 }}>
-              <input
-                type="checkbox"
-                checked={Boolean(faults.paymentTimeoutAndDuplicate)}
-                onChange={async (e) => {
-                  const r = await fetch(`${API.sim}/faults`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ paymentTimeoutAndDuplicate: e.target.checked }),
-                  }).then((x) => x.json());
-                  setFaults(r);
-                }}
-              />{' '}
-              Payment Gateway: Timeout + Duplicate Callback
-            </label>
-            <label style={{ display: 'block', marginBottom: 8 }}>
-              SMS Silent Drop Rate:{' '}
-              <input
-                type="number"
-                step="0.01"
-                value={faults.smsSilentDropRate ?? 0.02}
-                onChange={async (e) => {
-                  const r = await fetch(`${API.sim}/faults`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ smsSilentDropRate: Number(e.target.value) }),
-                  }).then((x) => x.json());
-                  setFaults(r);
-                }}
-                style={{ width: 80 }}
-              />
-            </label>
-          </div>
-        </div>
-      )}
-
-      {tab === 'candidate' && (
-        <div style={cardStyle}>
-          <h2 style={{ marginTop: 0, fontSize: 17 }}>Candidate Self-Service</h2>
-          <div style={{ marginBottom: 12 }}>
-            <label>Select Candidate: </label>
-            <select
-              value={selectedCandidateId}
-              onChange={(e) => setSelectedCandidateId(e.target.value)}
-              style={{ padding: 6, minWidth: 280 }}
-            >
-              {candidates.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.roll_number} — {c.name} ({c.fee_status})
-                </option>
-              ))}
-            </select>
-            <button
-              style={{ ...btnStyle, marginLeft: 8 }}
-              onClick={async () => {
-                const r = await fetch(`${API.app}/candidates/${selectedCandidateId}/photo`, {
-                  method: 'PUT',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    'x-role': 'candidate',
-                    'x-user-id': selectedCandidateId,
-                  },
-                  body: JSON.stringify({ photoData: `new-photo-${Date.now()}` }),
-                }).then((x) => x.json());
-                appendLog(`Photo updated (priority regen triggered): v${r.photo_version}`);
-                setTimeout(() => void loadCandidateViews(selectedCandidateId), 500);
-              }}
-            >
-              Update Photo (Priority Reissue)
-            </button>
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-            <div style={{ border: '1px solid #e2e8f0', padding: 12, borderRadius: 6 }}>
-              <h3 style={{ marginTop: 0, fontSize: 15 }}>Admit Card Status</h3>
-              <pre style={{ fontSize: 12, overflow: 'auto' }}>{JSON.stringify(admitView, null, 2)}</pre>
+          <div className="stat-card">
+            <div className="stat-label">Active Exam Centres</div>
+            <div className="stat-value">
+              {activeCentres} <span style={{ fontSize: 14, color: '#64748b' }}>/ {centres.length}</span>
             </div>
-            <div style={{ border: '1px solid #e2e8f0', padding: 12, borderRadius: 6 }}>
-              <h3 style={{ marginTop: 0, fontSize: 15 }}>Result & Revision Trace</h3>
-              <pre style={{ fontSize: 12, overflow: 'auto' }}>{JSON.stringify(resultView, null, 2)}</pre>
+          </div>
+          <div className="stat-card">
+            <div className="stat-label">Open OMR Reviews</div>
+            <div className="stat-value" style={{ color: openReviewCount > 0 ? '#d97706' : '#059669' }}>
+              {openReviewCount}
+            </div>
+          </div>
+          <div className="stat-card">
+            <div className="stat-label">Gateway Faults</div>
+            <div className="stat-value" style={{ fontSize: 15, marginTop: 10 }}>
+              {faults.paymentTimeoutAndDuplicate ? (
+                <span className="badge badge-amber">Timeout + Dup ON</span>
+              ) : (
+                <span className="badge badge-green">Nominal</span>
+              )}
             </div>
           </div>
         </div>
-      )}
 
-      {tab === 'review' && (
-        <div style={cardStyle}>
-          <h2 style={{ marginTop: 0, fontSize: 17 }}>Human Review Queue (Unreadable OMR Sheets)</h2>
-          {reviewItems.length === 0 ? (
-            <p>No sheets in review queue.</p>
-          ) : (
-            reviewItems.map((item) => (
-              <div key={item.id} style={{ borderBottom: '1px solid #e2e8f0', padding: '8px 0' }}>
-                <div>
-                  <strong>Sheet:</strong> {item.sheet_id} | <strong>Candidate:</strong> {item.candidate_id} |{' '}
-                  <strong>Status:</strong> {item.status}
-                </div>
-                {item.status === 'OPEN' && (
-                  <button
-                    style={{ ...btnStyle, marginTop: 6 }}
-                    onClick={async () => {
-                      await fetch(`${API.scoring}/review-queue/${item.id}/resolve`, {
+        <nav className="tabs">
+          {[
+            ['ops', 'Operations & Simulators'],
+            ['candidate', 'Candidate Portal'],
+            ['review', `Human Review Queue (${openReviewCount})`],
+            ['qr', 'QR Verification'],
+            ['trace', 'Trace Inspector'],
+          ].map(([id, label]) => (
+            <button key={id} className={`tab-btn ${tab === id ? 'active' : ''}`} onClick={() => setTab(id as any)}>
+              {label}
+            </button>
+          ))}
+        </nav>
+
+        {tab === 'ops' && (
+          <div>
+            <div className="card">
+              <div className="card-title">
+                <span>Exam Lifecycle Pipeline</span>
+                <span className="badge badge-blue">Idempotent & Event-Driven</span>
+              </div>
+              <div className="btn-group">
+                <button
+                  className="btn"
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void runAction('Allocation', async () => {
+                      const r = await fetch(`${API.alloc}/allocations/run`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ responses: { '1': 'A', '2': 'B', '3': 'C' }, resolvedBy: 'human-op' }),
-                      });
-                      appendLog(`Resolved review item ${item.id}`);
-                      void refreshAll();
+                        body: JSON.stringify({}),
+                      }).then((x) => x.json());
+                      appendLog(`Allocation run: allocated=${r.allocatedCount ?? 0}, unallocated=${r.unallocatedCount ?? 0}`);
+                      await refreshAll();
+                    })
+                  }
+                >
+                  1. Run Deterministic Allocation
+                </button>
+                <button
+                  className="btn"
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void runAction('Admit Cards', async () => {
+                      const r = await fetch(`${API.alloc}/admit-cards/generate`, { method: 'POST' }).then((x) =>
+                        x.json()
+                      );
+                      appendLog(`Admit card batch enqueued: ${r.enqueuedCount ?? 0} jobs`);
+                      if (selectedCandidateId) setTimeout(() => void loadCandidateViews(selectedCandidateId), 800);
+                    })
+                  }
+                >
+                  2. Generate Admit Cards (Bulk)
+                </button>
+                <button
+                  className="btn btn-secondary"
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void runAction('Normalisation', async () => {
+                      const r = await fetch(`${API.scoring}/normalisation/run`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ reason: 'Manual console run' }),
+                      }).then((x) => x.json());
+                      appendLog(`Normalisation: ${JSON.stringify(r)}`);
+                    })
+                  }
+                >
+                  3. Run Normalisation
+                </button>
+                <button
+                  className="btn btn-success"
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void runAction('Publish', async () => {
+                      const r = await fetch(`${API.scoring}/results/publish`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ reason: 'Console publication' }),
+                      }).then((x) => x.json());
+                      appendLog(`Publish results: ${JSON.stringify(r)}`);
+                    })
+                  }
+                >
+                  4. Publish Results (Gate-Checked)
+                </button>
+                <button
+                  className="btn btn-secondary"
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void runAction('Clock', async () => {
+                      const r = await fetch(`${API.app}/clock`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ advanceMs: 3600 * 1000 }),
+                      }).then((x) => x.json());
+                      setVirtualNow(r.virtualNow);
+                      appendLog(`Virtual clock advanced +1h -> ${r.virtualNow}`);
+                    })
+                  }
+                >
+                  Advance Clock +1h
+                </button>
+              </div>
+            </div>
+
+            <div className="grid-2">
+              <div className="card">
+                <div className="card-title">Exam Centres ({centres.length})</div>
+                <div style={{ overflowX: 'auto' }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Centre</th>
+                        <th>District</th>
+                        <th>Capacity (GF)</th>
+                        <th>Status</th>
+                        <th>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {centres.map((c) => (
+                        <tr key={c.id}>
+                          <td>
+                            <strong>{c.id}</strong>
+                            <div style={{ fontSize: 11, color: '#64748b' }}>{c.name}</div>
+                          </td>
+                          <td>{c.district}</td>
+                          <td>
+                            {c.total_seats} <span style={{ color: '#64748b' }}>({c.ground_floor_seats} GF)</span>
+                          </td>
+                          <td>
+                            {c.is_cancelled ? (
+                              <span className="badge badge-red">CANCELLED</span>
+                            ) : (
+                              <span className="badge badge-green">ACTIVE</span>
+                            )}
+                          </td>
+                          <td>
+                            {!c.is_cancelled && (
+                              <button
+                                className="btn btn-danger btn-sm"
+                                onClick={() =>
+                                  void runAction(`Cancel ${c.id}`, async () => {
+                                    const r = await fetch(`${API.alloc}/centres/${c.id}/cancel`, {
+                                      method: 'POST',
+                                    }).then((x) => x.json());
+                                    appendLog(
+                                      `Cancelled ${c.id}: displaced=${r.displacedCount}, reallocated=${r.reallocatedCount}`
+                                    );
+                                    await refreshAll();
+                                  })
+                                }
+                              >
+                                Cancel
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="card-title">Simulator Fault Injection Switches</div>
+                <p style={{ fontSize: 13, color: '#475569', marginTop: 0 }}>
+                  Inject real-world failures into external vendors and watch ParikshaHub invariants hold.
+                </p>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14, fontSize: 14 }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(faults.paymentTimeoutAndDuplicate)}
+                    onChange={async (e) => {
+                      const r = await fetch(`${API.sim}/faults`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ paymentTimeoutAndDuplicate: e.target.checked }),
+                      }).then((x) => x.json());
+                      setFaults(r);
+                      appendLog(`Payment fault switch -> ${e.target.checked}`);
                     }}
-                  >
-                    Resolve with Sample Responses
-                  </button>
+                  />
+                  <span>
+                    <strong>Payment Gateway:</strong> Timeout + Duplicate Callback
+                  </span>
+                </label>
+
+                <div style={{ fontSize: 14 }}>
+                  <label style={{ display: 'block', marginBottom: 6, fontWeight: 600 }}>
+                    SMS Vendor Silent Drop Rate (0.0 – 1.0)
+                  </label>
+                  <input
+                    className="input"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    max="1"
+                    value={faults.smsSilentDropRate ?? 0.02}
+                    onChange={async (e) => {
+                      const r = await fetch(`${API.sim}/faults`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ smsSilentDropRate: Number(e.target.value) }),
+                      }).then((x) => x.json());
+                      setFaults(r);
+                      appendLog(`SMS silent drop rate -> ${r.smsSilentDropRate}`);
+                    }}
+                    style={{ width: 120 }}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'candidate' && (
+          <div>
+            <div className="card">
+              <div className="card-title">Candidate Self-Service Portal</div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
+                <select
+                  className="select"
+                  value={selectedCandidateId}
+                  onChange={(e) => setSelectedCandidateId(e.target.value)}
+                  style={{ minWidth: 320 }}
+                >
+                  {candidates.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.roll_number} — {c.name} ({c.fee_status})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  className="btn"
+                  onClick={async () => {
+                    const r = await fetch(`${API.app}/candidates/${selectedCandidateId}/photo`, {
+                      method: 'PUT',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        'x-role': 'candidate',
+                        'x-user-id': selectedCandidateId,
+                      },
+                      body: JSON.stringify({ photoData: `new-photo-${Date.now()}` }),
+                    }).then((x) => x.json());
+                    appendLog(`Photo updated -> v${r.photo_version} (priority admit card queued)`);
+                    setTimeout(() => void loadCandidateViews(selectedCandidateId), 700);
+                  }}
+                >
+                  Update Photo (Priority Reissue)
+                </button>
+                <button className="btn btn-secondary" onClick={() => void loadCandidateViews(selectedCandidateId)}>
+                  Reload Status
+                </button>
+              </div>
+
+              {selectedCandidate && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 14 }}>
+                  <span className="badge badge-blue">Roll: {selectedCandidate.roll_number}</span>
+                  <span className="badge badge-green">Fee: {selectedCandidate.fee_status}</span>
+                  <span className="badge badge-gray">
+                    Prefs: {selectedCandidate.pref_district_1}, {selectedCandidate.pref_district_2},{' '}
+                    {selectedCandidate.pref_district_3}
+                  </span>
+                  {selectedCandidate.needs_ground_floor && <span className="badge badge-amber">Ground Floor</span>}
+                  {selectedCandidate.needs_scribe && <span className="badge badge-amber">Scribe Assigned</span>}
+                </div>
+              )}
+            </div>
+
+            <div className="grid-2">
+              <div className="card">
+                <div className="card-title">
+                  <span>Admit Card Status</span>
+                  {admitView?.status && (
+                    <span className={`badge ${admitView.status === 'VALID' ? 'badge-green' : 'badge-amber'}`}>
+                      {admitView.status}
+                    </span>
+                  )}
+                </div>
+                {admitView && !admitView.error ? (
+                  <div style={{ fontSize: 13 }}>
+                    <p>
+                      <strong>Centre:</strong> {admitView.centre_id || 'Pending allocation'} |{' '}
+                      <strong>Shift:</strong> {admitView.shift_id || '—'} | <strong>Seat:</strong>{' '}
+                      {admitView.seat_number || '—'}
+                    </p>
+                    <p>
+                      <strong>Version:</strong> v{admitView.version || 0}
+                    </p>
+                    {admitView.qr_token && (
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <code style={{ background: '#f1f5f9', padding: '4px 8px', borderRadius: 6, fontSize: 12 }}>
+                          {admitView.qr_token}
+                        </code>
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          onClick={async () => {
+                            setQrInput(admitView.qr_token);
+                            const r = await fetch(
+                              `${API.read}/qr/${encodeURIComponent(admitView.qr_token)}`
+                            ).then((x) => x.json());
+                            setQrResult(r);
+                            setTab('qr');
+                          }}
+                        >
+                          Verify QR
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <p style={{ color: '#64748b', fontSize: 13 }}>No admit card record yet.</p>
                 )}
               </div>
-            ))
-          )}
-        </div>
-      )}
 
-      {tab === 'qr' && (
-        <div style={cardStyle}>
-          <h2 style={{ marginTop: 0, fontSize: 17 }}>Public QR Code Verification</h2>
-          <input
-            value={qrInput}
-            onChange={(e) => setQrInput(e.target.value)}
-            placeholder="Paste QR token (e.g. QR-...)"
-            style={{ padding: 8, width: 380, marginRight: 8 }}
-          />
-          <button
-            style={btnStyle}
-            onClick={async () => {
-              const r = await fetch(`${API.read}/qr/${encodeURIComponent(qrInput)}`).then((x) => x.json());
-              setQrResult(r);
-            }}
-          >
-            Verify QR
-          </button>
-          {qrResult && <pre style={{ fontSize: 13, marginTop: 12 }}>{JSON.stringify(qrResult, null, 2)}</pre>}
-        </div>
-      )}
+              <div className="card">
+                <div className="card-title">
+                  <span>Result & Revision Trace</span>
+                  {resultView?.latest && (
+                    <span className="badge badge-green">Rev {resultView.latest.revision_number}</span>
+                  )}
+                </div>
+                {resultView?.latest ? (
+                  <div style={{ fontSize: 13 }}>
+                    <p>
+                      <strong>Normalised Marks:</strong> {resultView.latest.normalised_marks} (Raw:{' '}
+                      {resultView.latest.raw_marks})
+                    </p>
+                    <p>
+                      <strong>Rank:</strong> #{resultView.latest.rank} | <strong>Status:</strong>{' '}
+                      <span className="badge badge-blue">{resultView.latest.selection_status}</span>
+                    </p>
+                    {resultView.latest.department_id && (
+                      <p>
+                        <strong>Allotted Post:</strong> {resultView.latest.post_name} ({resultView.latest.department_id})
+                      </p>
+                    )}
+                    <p style={{ color: '#64748b' }}>
+                      <strong>Reason:</strong> {resultView.latest.reason}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="badge badge-amber" style={{ padding: '8px 12px', fontSize: 12 }}>
+                    {resultView?.error || 'Results are not published yet (Publication Gate active)'}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
-      {tab === 'trace' && (
-        <div style={cardStyle}>
-          <h2 style={{ marginTop: 0, fontSize: 17 }}>Distributed Correlation ID Trace</h2>
-          <input
-            value={traceId}
-            onChange={(e) => setTraceId(e.target.value)}
-            placeholder="Enter x-correlation-id"
-            style={{ padding: 8, width: 380, marginRight: 8 }}
-          />
-          <button
-            style={btnStyle}
-            onClick={async () => {
-              const r = await fetch(`${API.app}/trace/${encodeURIComponent(traceId)}`).then((x) => x.json());
-              setTraceSteps(r.steps || []);
-            }}
-          >
-            Lookup Trace
-          </button>
-          <pre style={{ fontSize: 12, marginTop: 12 }}>{JSON.stringify(traceSteps, null, 2)}</pre>
-        </div>
-      )}
+        {tab === 'review' && (
+          <div className="card">
+            <div className="card-title">Human Review Queue (Unreadable OMR Sheets)</div>
+            {reviewItems.length === 0 ? (
+              <p style={{ color: '#64748b', fontSize: 14 }}>No unreadable sheets in the review queue.</p>
+            ) : (
+              <table>
+                <thead>
+                  <tr>
+                    <th>Sheet ID</th>
+                    <th>Candidate</th>
+                    <th>Shift</th>
+                    <th>Status</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {reviewItems.map((item) => (
+                    <tr key={item.id}>
+                      <td>
+                        <code>{item.sheet_id.slice(0, 12)}...</code>
+                      </td>
+                      <td>
+                        <code>{item.candidate_id.slice(0, 12)}...</code>
+                      </td>
+                      <td>{item.shift_id}</td>
+                      <td>
+                        <span className={`badge ${item.status === 'OPEN' ? 'badge-amber' : 'badge-green'}`}>
+                          {item.status}
+                        </span>
+                      </td>
+                      <td>
+                        {item.status === 'OPEN' && (
+                          <button
+                            className="btn btn-sm"
+                            onClick={async () => {
+                              await fetch(`${API.scoring}/review-queue/${item.id}/resolve`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                  responses: { '1': 'A', '2': 'B', '3': 'C' },
+                                  resolvedBy: 'human-op',
+                                }),
+                              });
+                              appendLog(`Resolved review item ${item.id}`);
+                              await refreshAll();
+                            }}
+                          >
+                            Resolve Sheet
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
 
-      <div style={{ ...cardStyle, background: '#0f172a', color: '#e2e8f0' }}>
-        <strong style={{ fontSize: 13 }}>Activity Log</strong>
-        <pre style={{ fontSize: 12, maxHeight: 160, overflow: 'auto', margin: '8px 0 0' }}>{log || 'Ready.'}</pre>
-      </div>
+        {tab === 'qr' && (
+          <div className="card">
+            <div className="card-title">Public QR Code Verification</div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+              <input
+                className="input"
+                value={qrInput}
+                onChange={(e) => setQrInput(e.target.value)}
+                placeholder="Paste QR token (e.g. QR-...)"
+                style={{ flex: 1, minWidth: 280 }}
+              />
+              <button
+                className="btn"
+                onClick={async () => {
+                  const r = await fetch(`${API.read}/qr/${encodeURIComponent(qrInput)}`).then((x) => x.json());
+                  setQrResult(r);
+                }}
+              >
+                Verify QR
+              </button>
+            </div>
+            {qrResult && (
+              <div style={{ marginTop: 16 }}>
+                <span className={`badge ${qrResult.valid ? 'badge-green' : 'badge-red'}`} style={{ fontSize: 13 }}>
+                  {qrResult.valid ? 'VALID ADMIT CARD' : `INVALID (${qrResult.invalidReason || qrResult.reason})`}
+                </span>
+                <pre style={{ fontSize: 12, background: '#f8fafc', padding: 12, borderRadius: 8, marginTop: 10 }}>
+                  {JSON.stringify(qrResult, null, 2)}
+                </pre>
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'trace' && (
+          <div className="card">
+            <div className="card-title">Distributed Correlation ID Trace</div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 16 }}>
+              <input
+                className="input"
+                value={traceId}
+                onChange={(e) => setTraceId(e.target.value)}
+                placeholder="Enter x-correlation-id"
+                style={{ flex: 1, minWidth: 280 }}
+              />
+              <button
+                className="btn"
+                onClick={async () => {
+                  const r = await fetch(`${API.app}/trace/${encodeURIComponent(traceId)}`).then((x) => x.json());
+                  setTraceSteps(r.steps || []);
+                }}
+              >
+                Lookup Trace
+              </button>
+            </div>
+            {traceSteps.length === 0 ? (
+              <p style={{ color: '#64748b', fontSize: 13 }}>Enter a correlation ID to view cross-service hops.</p>
+            ) : (
+              <div>
+                {traceSteps.map((s, idx) => (
+                  <div className="timeline-item" key={idx}>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>
+                      {s.service} · <span style={{ color: '#2563eb' }}>{s.action}</span>
+                    </div>
+                    <div style={{ fontSize: 11, color: '#64748b' }}>{s.ts}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="console">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong style={{ fontSize: 13 }}>Live Activity Console</strong>
+            {log && (
+              <button className="btn btn-secondary btn-sm" onClick={() => setLog('')}>
+                Clear
+              </button>
+            )}
+          </div>
+          <pre>{log || 'Ready. Use Operations & Simulators to run the exam lifecycle.'}</pre>
+        </div>
+      </main>
     </div>
   );
 }
