@@ -1,0 +1,78 @@
+name: CI & Deploy Backend to VM
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --dangerously-allow-all-builds
+
+      - name: Build all workspaces
+        run: pnpm build
+
+      - name: Run unit and property-based tests
+        run: pnpm test
+
+  deploy-backend:
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.VM_SSH_KEY }}" > ~/.ssh/vm_key
+          chmod 600 ~/.ssh/vm_key
+          ssh-keyscan -H "${{ secrets.VM_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Sync repository to VM
+        run: |
+          rsync -az --delete \
+            --exclude='node_modules' \
+            --exclude='.git' \
+            --exclude='.local-s3' \
+            --exclude='dist' \
+            --exclude='*.pdf' \
+            -e "ssh -i ~/.ssh/vm_key" \
+            ./ "${{ secrets.VM_USER }}@${{ secrets.VM_HOST }}:~/parikshahub/"
+
+      - name: Build and restart backend stack on VM
+        run: |
+          ssh -i ~/.ssh/vm_key "${{ secrets.VM_USER }}@${{ secrets.VM_HOST }}" "
+            cd ~/parikshahub &&
+            sudo docker compose up -d --build \
+              postgres redis migrate simulators \
+              application-service allocation-service admit-worker \
+              scoring-service scoring-worker \
+              notification-service read-model-service \
+              seed proxy
+          "
+
+      - name: Verify live health endpoints
+        run: |
+          sleep 5
+          for p in app alloc scoring notif read sim; do
+            echo "Checking /api/$p/health..."
+            curl -sSf "http://${{ secrets.VM_HOST }}/api/$p/health"
+            echo ""
+          done

@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
 
 const host = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
-const isProxied = typeof window !== 'undefined' && (window.location.port === '' || window.location.port === '80' || window.location.port === '443');
+const isProxied =
+  import.meta.env.PROD ||
+  (typeof window !== 'undefined' &&
+    (window.location.port === '' || window.location.port === '80' || window.location.port === '443'));
 const API = {
   app: import.meta.env.VITE_APP_URL || (isProxied ? '/api/app' : `http://${host}:4001`),
   alloc: import.meta.env.VITE_ALLOC_URL || (isProxied ? '/api/alloc' : `http://${host}:4002`),
