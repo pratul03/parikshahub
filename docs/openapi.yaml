@@ -1,0 +1,199 @@
+openapi: 3.0.3
+info:
+  title: ParikshaHub API
+  version: 1.0.0
+  description: Public, candidate, controller, scoring, and department webhook interfaces for ParikshaHub.
+servers:
+  - url: http://localhost:4001
+    description: Application Service
+  - url: http://localhost:4002
+    description: Allocation Service
+  - url: http://localhost:4003
+    description: Scoring Service
+  - url: http://localhost:4004
+    description: Notification Service
+  - url: http://localhost:4005
+    description: Read Model Service
+paths:
+  /candidates:
+    post:
+      summary: Register a new candidate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, phone, dob, prefDistrict1, prefDistrict2, prefDistrict3]
+              properties:
+                name: { type: string }
+                email: { type: string }
+                phone: { type: string }
+                dob: { type: string, format: date }
+                prefDistrict1: { type: string }
+                prefDistrict2: { type: string }
+                prefDistrict3: { type: string }
+                needsGroundFloor: { type: boolean }
+                needsScribe: { type: boolean }
+                feeWaiver: { type: boolean }
+      responses:
+        '201':
+          description: Candidate registered
+  /candidates/{id}/photo:
+    put:
+      summary: Update candidate photo (triggers priority admit card regeneration)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Photo updated
+  /payments/initiate:
+    post:
+      summary: Initiate exam fee payment (idempotent)
+      responses:
+        '201':
+          description: Payment initiated
+  /payments/callback:
+    post:
+      summary: Idempotent payment gateway callback
+      responses:
+        '200':
+          description: Callback processed idempotently
+  /objections:
+    post:
+      summary: File an answer key objection (₹100)
+      responses:
+        '201':
+          description: Objection recorded
+  /objections/{id}/resolve:
+    post:
+      summary: Resolve an objection (upheld refunds ₹100 exactly once)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Objection resolved
+  /allocations/run:
+    post:
+      summary: Run deterministic seat allocation
+      responses:
+        '200':
+          description: Allocation completed
+  /centres/{id}/cancel:
+    post:
+      summary: Cancel a centre and reallocate only displaced candidates
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Centre cancelled and displaced candidates reallocated
+  /admit-cards/generate:
+    post:
+      summary: Enqueue bulk admit card generation jobs
+      responses:
+        '200':
+          description: Jobs enqueued
+  /scans/batches/init:
+    post:
+      summary: Initialize or resume a scan batch upload
+      responses:
+        '201':
+          description: Batch initialized
+  /scans/batches/{batchId}/chunk:
+    post:
+      summary: Upload a chunk of answer sheets (idempotent)
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Chunk accepted
+  /attendance/sync:
+    post:
+      summary: Sync centre attendance (supports late/out-of-order sync)
+      responses:
+        '200':
+          description: Attendance synced and absent sheets flagged
+  /answer-keys:
+    post:
+      summary: Publish a versioned provisional or revised answer key
+      responses:
+        '201':
+          description: Answer key saved and re-scoring enqueued
+  /normalisation/run:
+    post:
+      summary: Run shift normalisation (versioned)
+      responses:
+        '200':
+          description: Normalisation completed
+  /results/publish:
+    post:
+      summary: Gate-checked result publication (409 if pending/review sheets remain)
+      responses:
+        '200':
+          description: Results published
+        '409':
+          description: Blocked by publication gate
+  /merit/rebuild:
+    post:
+      summary: Rebuild merit list from merit_history
+      responses:
+        '200':
+          description: Merit list rebuilt
+  /admit-cards/{candidateId}:
+    get:
+      summary: Read-model admit card status lookup
+      parameters:
+        - name: candidateId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Admit card status
+  /qr/{token}:
+    get:
+      summary: Public QR verification (immediately reflects invalidations)
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: QR validity status
+  /results/{candidateId}:
+    get:
+      summary: Gated result lookup (403 before publishAt)
+      parameters:
+        - name: candidateId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Result and revision history
+        '403':
+          description: Not yet published or unauthorized
+  /departments/{deptId}/webhook:
+    post:
+      summary: Department selection webhook contract (signed with X-ParikshaHub-Signature)
+      parameters:
+        - name: deptId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Selection update acknowledged
