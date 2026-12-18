@@ -64,12 +64,20 @@ export default function App() {
   async function loadCandidateViews(cid: string) {
     if (!cid) return;
     const headers = { 'x-role': 'candidate', 'x-user-id': cid };
-    const [adm, res] = await Promise.all([
+    const [adm, pubStatus] = await Promise.all([
       fetch(`${API.read}/admit-cards/${cid}`, { headers }).then((r) => r.json()),
-      fetch(`${API.read}/results/${cid}`, { headers }).then((r) => r.json()),
+      fetch(`${API.read}/publication-status`).then((r) => r.json()),
     ]);
     setAdmitView(adm);
-    setResultView(res);
+    if (pubStatus.published) {
+      const res = await fetch(`${API.read}/results/${cid}`, { headers }).then((r) => r.json());
+      setResultView(res);
+    } else {
+      setResultView({
+        error: 'Results are not published yet (Publication Gate active)',
+        publishAt: pubStatus.publishAt,
+      });
+    }
   }
 
   useEffect(() => {

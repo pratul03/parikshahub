@@ -34,6 +34,21 @@ app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: SERVICE_NAME, timestamp: new Date().toISOString() });
 });
 
+app.get('/publication-status', async (_req, res) => {
+  const now = await getVirtualNow();
+  const meta = await pool.query<{ latest_revision: number; publish_at: Date | null }>(
+    `SELECT latest_revision, publish_at FROM read_svc.publication_meta WHERE id = 1`
+  );
+  const publishAt = meta.rows[0]?.publish_at || null;
+  const published = Boolean(publishAt && now.getTime() >= publishAt.getTime());
+  res.json({
+    published,
+    latestRevision: meta.rows[0]?.latest_revision || 0,
+    publishAt: publishAt ? publishAt.toISOString() : null,
+    virtualNow: now.toISOString(),
+  });
+});
+
 app.get('/admit-cards/:candidateId', async (req, res) => {
   const { candidateId } = req.params;
   if (!checkCandidateAccess(req, candidateId)) {
