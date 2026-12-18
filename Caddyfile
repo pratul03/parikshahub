@@ -1,0 +1,23 @@
+:80 {
+  handle_path /api/app/* {
+    reverse_proxy application-service:4001
+  }
+  handle_path /api/alloc/* {
+    reverse_proxy allocation-service:4002
+  }
+  handle_path /api/scoring/* {
+    reverse_proxy scoring-service:4003
+  }
+  handle_path /api/notif/* {
+    reverse_proxy notification-service:4004
+  }
+  handle_path /api/read/* {
+    reverse_proxy read-model-service:4005
+  }
+  handle_path /api/sim/* {
+    reverse_proxy simulators:4006
+  }
+  handle {
+    reverse_proxy web:3000
+  }
+}

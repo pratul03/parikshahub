@@ -34,6 +34,7 @@ services:
       - "9001:9001"
 
   migrate:
+    image: parikshahub-backend:latest
     build:
       context: .
       dockerfile: Dockerfile.backend
@@ -45,9 +46,7 @@ services:
         condition: service_healthy
 
   simulators:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
+    image: parikshahub-backend:latest
     command: ["node", "services/simulators/dist/index.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
@@ -60,9 +59,7 @@ services:
         condition: service_healthy
 
   application-service:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
+    image: parikshahub-backend:latest
     command: ["node", "services/application-service/dist/index.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
@@ -76,9 +73,7 @@ services:
         condition: service_completed_successfully
 
   allocation-service:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
+    image: parikshahub-backend:latest
     command: ["node", "services/allocation-service/dist/index.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
@@ -91,9 +86,7 @@ services:
         condition: service_completed_successfully
 
   admit-worker:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
+    image: parikshahub-backend:latest
     command: ["node", "services/allocation-service/dist/worker.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
@@ -104,9 +97,7 @@ services:
         condition: service_completed_successfully
 
   scoring-service:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
+    image: parikshahub-backend:latest
     command: ["node", "services/scoring-service/dist/index.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
@@ -119,9 +110,7 @@ services:
         condition: service_completed_successfully
 
   scoring-worker:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
+    image: parikshahub-backend:latest
     command: ["node", "services/scoring-service/dist/worker.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
@@ -132,9 +121,7 @@ services:
         condition: service_completed_successfully
 
   notification-service:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
+    image: parikshahub-backend:latest
     command: ["node", "services/notification-service/dist/index.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
@@ -147,9 +134,7 @@ services:
         condition: service_completed_successfully
 
   read-model-service:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
+    image: parikshahub-backend:latest
     command: ["node", "services/read-model-service/dist/index.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
@@ -162,9 +147,7 @@ services:
         condition: service_completed_successfully
 
   seed:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
+    image: parikshahub-backend:latest
     command: ["pnpm", "exec", "tsx", "scripts/seed.ts"]
     environment:
       APPLICATION_SERVICE_URL: http://application-service:4001
@@ -189,3 +172,18 @@ services:
       - allocation-service
       - scoring-service
       - read-model-service
+
+  proxy:
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      - web
+      - application-service
+      - allocation-service
+      - scoring-service
+      - notification-service
+      - read-model-service
+      - simulators
