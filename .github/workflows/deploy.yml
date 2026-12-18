@@ -60,9 +60,10 @@ jobs:
 
       - name: Build and restart backend stack on VM
         run: |
+          SSLIP_HOST="$(echo '${{ secrets.VM_HOST }}' | tr '.' '-').sslip.io"
           ssh -i ~/.ssh/vm_key "${{ secrets.VM_USER }}@${{ secrets.VM_HOST }}" "
             cd ~/parikshahub &&
-            sudo docker compose up -d --build \
+            SITE_ADDRESS=$SSLIP_HOST sudo -E docker compose up -d --build \
               postgres redis migrate simulators \
               application-service allocation-service admit-worker \
               scoring-service scoring-worker \
@@ -70,11 +71,12 @@ jobs:
               seed proxy
           "
 
-      - name: Verify live health endpoints
+      - name: Verify live health endpoints (HTTPS)
         run: |
-          sleep 5
+          SSLIP_HOST="$(echo '${{ secrets.VM_HOST }}' | tr '.' '-').sslip.io"
+          sleep 8
           for p in app alloc scoring notif read sim; do
-            echo "Checking /api/$p/health..."
-            curl -sSf "http://${{ secrets.VM_HOST }}/api/$p/health"
+            echo "Checking https://$SSLIP_HOST/api/$p/health..."
+            curl -sSf "https://$SSLIP_HOST/api/$p/health"
             echo ""
           done

@@ -1,4 +1,4 @@
-:80 {
+{$SITE_ADDRESS::80} {
   handle_path /api/app/* {
     reverse_proxy application-service:4001
   }
