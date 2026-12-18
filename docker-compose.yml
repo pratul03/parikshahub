@@ -1,3 +1,9 @@
+x-backend: &backend
+  image: parikshahub-backend:latest
+  build:
+    context: .
+    dockerfile: Dockerfile.backend
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -23,21 +29,8 @@ services:
       timeout: 5s
       retries: 10
 
-  minio:
-    image: minio/minio:latest
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
-    ports:
-      - "9000:9000"
-      - "9001:9001"
-
   migrate:
-    image: parikshahub-backend:latest
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
+    <<: *backend
     command: ["pnpm", "exec", "tsx", "scripts/migrate.ts"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
@@ -46,12 +39,14 @@ services:
         condition: service_healthy
 
   simulators:
-    image: parikshahub-backend:latest
+    <<: *backend
     command: ["node", "services/simulators/dist/index.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
       SCORING_SERVICE_URL: http://scoring-service:4003
+    volumes:
+      - s3_data:/app/.local-s3
     ports:
       - "4006:4006"
     depends_on:
@@ -59,12 +54,12 @@ services:
         condition: service_healthy
 
   application-service:
-    image: parikshahub-backend:latest
+    <<: *backend
     command: ["node", "services/application-service/dist/index.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
-      S3_ENDPOINT: http://minio:9000
+      S3_ENDPOINT: http://simulators:4006/s3
       SIMULATORS_URL: http://simulators:4006
     ports:
       - "4001:4001"
@@ -73,12 +68,12 @@ services:
         condition: service_completed_successfully
 
   allocation-service:
-    image: parikshahub-backend:latest
+    <<: *backend
     command: ["node", "services/allocation-service/dist/index.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
-      S3_ENDPOINT: http://minio:9000
+      S3_ENDPOINT: http://simulators:4006/s3
     ports:
       - "4002:4002"
     depends_on:
@@ -86,23 +81,23 @@ services:
         condition: service_completed_successfully
 
   admit-worker:
-    image: parikshahub-backend:latest
+    <<: *backend
     command: ["node", "services/allocation-service/dist/worker.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
-      S3_ENDPOINT: http://minio:9000
+      S3_ENDPOINT: http://simulators:4006/s3
     depends_on:
       migrate:
         condition: service_completed_successfully
 
   scoring-service:
-    image: parikshahub-backend:latest
+    <<: *backend
     command: ["node", "services/scoring-service/dist/index.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
-      S3_ENDPOINT: http://minio:9000
+      S3_ENDPOINT: http://simulators:4006/s3
     ports:
       - "4003:4003"
     depends_on:
@@ -110,18 +105,18 @@ services:
         condition: service_completed_successfully
 
   scoring-worker:
-    image: parikshahub-backend:latest
+    <<: *backend
     command: ["node", "services/scoring-service/dist/worker.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
-      S3_ENDPOINT: http://minio:9000
+      S3_ENDPOINT: http://simulators:4006/s3
     depends_on:
       migrate:
         condition: service_completed_successfully
 
   notification-service:
-    image: parikshahub-backend:latest
+    <<: *backend
     command: ["node", "services/notification-service/dist/index.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
@@ -134,12 +129,12 @@ services:
         condition: service_completed_successfully
 
   read-model-service:
-    image: parikshahub-backend:latest
+    <<: *backend
     command: ["node", "services/read-model-service/dist/index.js"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
-      S3_ENDPOINT: http://minio:9000
+      S3_ENDPOINT: http://simulators:4006/s3
     ports:
       - "4005:4005"
     depends_on:
@@ -147,7 +142,7 @@ services:
         condition: service_completed_successfully
 
   seed:
-    image: parikshahub-backend:latest
+    <<: *backend
     command: ["pnpm", "exec", "tsx", "scripts/seed.ts"]
     environment:
       APPLICATION_SERVICE_URL: http://application-service:4001
@@ -187,3 +182,6 @@ services:
       - notification-service
       - read-model-service
       - simulators
+
+volumes:
+  s3_data:
