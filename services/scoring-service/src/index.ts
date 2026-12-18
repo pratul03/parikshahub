@@ -32,7 +32,7 @@ app.use(express.json({ limit: '10mb' }));
 app.use(correlationMiddleware);
 
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', service: SERVICE_NAME });
+  res.json({ status: 'ok', service: SERVICE_NAME, timestamp: new Date().toISOString() });
 });
 
 // ==================== RESUMABLE SCAN BATCH UPLOAD (Scenario 7) ====================

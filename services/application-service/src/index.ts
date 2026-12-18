@@ -36,7 +36,7 @@ function checkCandidateAccess(req: express.Request, targetCandidateId: string): 
 }
 
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', service: SERVICE_NAME });
+  res.json({ status: 'ok', service: SERVICE_NAME, timestamp: new Date().toISOString() });
 });
 
 app.get('/clock', async (_req, res) => {

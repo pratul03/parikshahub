@@ -29,7 +29,7 @@ app.use(express.json());
 app.use(correlationMiddleware);
 
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', service: SERVICE_NAME });
+  res.json({ status: 'ok', service: SERVICE_NAME, timestamp: new Date().toISOString() });
 });
 
 app.post('/centres', async (req, res) => {

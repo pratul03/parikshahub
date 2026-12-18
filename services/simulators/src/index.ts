@@ -33,7 +33,7 @@ const deptReceived = new Map<string, Array<{ receivedAt: string; signatureValid:
 const smsTimestamps: number[] = [];
 
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', service: SERVICE_NAME });
+  res.json({ status: 'ok', service: SERVICE_NAME, timestamp: new Date().toISOString() });
 });
 
 app.get('/faults', (_req, res) => {
