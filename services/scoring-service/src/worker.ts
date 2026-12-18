@@ -236,7 +236,9 @@ async function start() {
   logger.info(`${SERVICE_NAME} started (scan-ingest + scoring workers)`);
 }
 
-start().catch((err) => {
-  logger.error('Failed to start scoring-worker', { error: String(err) });
-  process.exit(1);
-});
+if (import.meta.url === `file://${process.argv[1]}`) {
+  start().catch((err) => {
+    logger.error('Failed to start scoring-worker', { error: String(err) });
+    process.exit(1);
+  });
+}
