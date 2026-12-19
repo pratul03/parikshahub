@@ -65,6 +65,7 @@ flowchart LR
 - **ADR-2: Transactional Outbox in each service's PostgreSQL schema** — Guarantees a service's DB state and announced events never disagree even on crash between commit and publish.
 - **ADR-3: PostgreSQL schema-per-service** — Enforces strict data ownership ("no service reads another's database") inside a single Postgres instance for zero-cost local/container setup, trivially splittable into separate DB instances at scale.
 - **ADR-4: Virtual Clock in Redis** — Allows testing publication minute gates and deadlines deterministically without wall-clock waiting.
+- **ADR-5: Signed bearer tokens, not trusted headers (Invariant 10)** — Every service verifies an HS256 token (Node `crypto`, no extra dependency) and authorises by role per route; a candidate token reaches only that candidate. Services call each other with short-lived `internal` tokens, scanning hubs with `hub` tokens. The payment callback is authenticated by the gateway's HMAC rather than a token, because the gateway is not a user. Secrets are generated on the server at deploy time and services refuse to start with the public defaults there (`REQUIRE_SECRETS=1`).
 
 ## 6. Scenario Coverage Table
 
@@ -90,7 +91,8 @@ flowchart LR
 | 18 | Delete & rebuild merit list from history | **PASS** | `pnpm scenario -- --scenario=18` |
 
 ## 7. Known Bugs & Limitations
-- **Demo auth headers**: Candidate access control (`x-role`, `x-user-id`) uses request headers for local/scenario testing rather than full JWT/session cookies.
+- **Demo staff accounts**: Staff log in with shared demo passwords (`DEMO_USERS`) published in the README so reviewers can use every role; a real board would use SSO. Candidates log in with roll number + date of birth, rate-limited per account. Tokens are stateless, so signing out does not revoke a token before its 12 h expiry.
+- **Object store access check**: The built-in S3 store accepts a request whose SigV4 credential names its access key; it does not recompute the signature. It is also unreachable from the public proxy.
 - **PDF generation**: Admit card PDFs are lightweight structured PDF/text payloads stored in S3 rather than rendered with a headless browser or heavy PDF library.
 - **Single-node Redis/Postgres**: Local tests run against a single Postgres and Redis instance; full 9-lakh scale requires connection pooling (PgBouncer) and read replicas as detailed in `docs/operations.md`.
 

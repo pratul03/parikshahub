@@ -1,4 +1,7 @@
-import { config } from '@parikshahub/shared';
+import { config, signToken } from '@parikshahub/shared';
+
+/** The seeder acts as an internal service. */
+const SEED_AUTH = { Authorization: `Bearer ${signToken({ sub: 'seed', role: 'internal' }, 3600)}` };
 
 async function waitForHealth(url: string, name: string) {
   for (let i = 0; i < 30; i++) {
@@ -42,13 +45,13 @@ export async function seedDemoData() {
 
   await fetch(`${config.services.allocation}/centres`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...SEED_AUTH },
     body: JSON.stringify({ centres, shifts }),
   });
 
   // 2. Seed 20 demo candidates
   const existing = await fetch(`${config.services.application}/candidates?limit=5`, {
-    headers: { 'x-role': 'admin' },
+    headers: SEED_AUTH,
   }).then((r) => r.json() as Promise<{ count: number }>);
 
   if (existing.count === 0) {
@@ -75,6 +78,25 @@ export async function seedDemoData() {
     }
   }
 
+  // 2b. A demo candidate with a known roll number and date of birth, so a
+  // reviewer can sign in as a candidate. Idempotent: a repeat is rejected
+  // by the unique roll number and ignored.
+  await fetch(`${config.services.application}/candidates`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      rollNumber: 'PH2026-DEMO-01',
+      name: 'Demo Candidate (login)',
+      email: 'demo-candidate@example.com',
+      phone: '9800000099',
+      dob: '1998-08-15',
+      prefDistrict1: districts[0],
+      prefDistrict2: districts[1],
+      prefDistrict3: districts[2],
+      feeWaiver: true,
+    }),
+  }).catch(() => undefined);
+
   // 3. Seed provisional answer keys for all 3 shifts (10 sample questions each)
   for (const s of shifts) {
     const answers: Record<string, string[]> = {};
@@ -83,7 +105,7 @@ export async function seedDemoData() {
     }
     await fetch(`${config.services.scoring}/answer-keys`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...SEED_AUTH },
       body: JSON.stringify({ shiftId: s.id, version: 1, keyType: 'PROVISIONAL', answers }),
     });
   }

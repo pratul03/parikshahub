@@ -15,6 +15,10 @@ import {
   QUEUES,
   signHmac,
   type EventEnvelope,
+  authMiddleware,
+  requireRole,
+  STAFF_ROLES,
+  OPS_ROLES,
 } from '@parikshahub/shared';
 
 const SERVICE_NAME = 'allocation-service';
@@ -29,12 +33,13 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 app.use(correlationMiddleware);
+app.use(authMiddleware);
 
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: SERVICE_NAME, timestamp: new Date().toISOString() });
 });
 
-app.post('/centres', async (req, res) => {
+app.post('/centres', requireRole(...OPS_ROLES), async (req, res) => {
   const { centres, shifts } = req.body as {
     centres: Array<{ id: string; district: string; name: string; totalSeats: number; groundFloorSeats: number }>;
     shifts: Array<{ id: string; name: string; examDate: string; startTime: string }>;
@@ -186,7 +191,7 @@ async function allocateCandidateDeterministic(
   };
 }
 
-app.post('/allocations/run', async (req, res) => {
+app.post('/allocations/run', requireRole(...OPS_ROLES), async (req, res) => {
   const { reset = false } = (req.body || {}) as { reset?: boolean };
   const runId = `run-${Date.now()}`;
 
@@ -270,12 +275,12 @@ app.post('/allocations/run', async (req, res) => {
   }
 });
 
-app.get('/allocations', async (_req, res) => {
+app.get('/allocations', requireRole(...STAFF_ROLES), async (_req, res) => {
   const allocations = await prisma.allocation.findMany({ orderBy: { createdAt: 'desc' }, take: 200 });
   res.json({ allocations });
 });
 
-app.post('/centres/:id/cancel', async (req, res) => {
+app.post('/centres/:id/cancel', requireRole(...OPS_ROLES), async (req, res) => {
   const centreId = req.params.id;
   const runId = `cancel-${centreId}-${Date.now()}`;
 
@@ -402,7 +407,7 @@ app.post('/centres/:id/cancel', async (req, res) => {
   }
 });
 
-app.post('/admit-cards/generate', async (_req, res) => {
+app.post('/admit-cards/generate', requireRole(...OPS_ROLES), async (_req, res) => {
   try {
     const jobsToEnqueue = await prisma.$transaction(async (tx) => {
       const activeAllocs = await tx.allocation.findMany({
@@ -600,7 +605,7 @@ async function sweepStuckAdmitCards(batch = 1000): Promise<number> {
   return stuck.length;
 }
 
-app.post('/admit-cards/sweep', async (_req, res) => {
+app.post('/admit-cards/sweep', requireRole(...OPS_ROLES), async (_req, res) => {
   res.json({ ok: true, reenqueued: await sweepStuckAdmitCards() });
 });
 

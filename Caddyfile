@@ -14,6 +14,10 @@
   handle_path /api/read/* {
     reverse_proxy read-model-service:4005
   }
+  # The object store (photos, answer sheets, admit cards) is internal-only.
+  handle /api/sim/s3* {
+    respond 404
+  }
   handle_path /api/sim/* {
     reverse_proxy simulators:4006
   }

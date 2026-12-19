@@ -2,7 +2,17 @@ openapi: 3.0.3
 info:
   title: ParikshaHub API
   version: 1.0.0
-  description: Public, candidate, controller, scoring, and department webhook interfaces for ParikshaHub.
+  description: |
+    Public, candidate, controller, scoring, and department webhook interfaces for ParikshaHub.
+
+    Authentication: POST /auth/login returns a bearer token (HS256 JWT, 12 h) carrying the
+    caller's role (candidate, helpdesk, controller, admin, hub, internal). Every endpoint
+    except /health, /auth/login, candidate registration, /clock (GET), /publication-status,
+    /qr/{token}, the public /merit, /scores/stats, /admit-cards/stats, /centres (GET) and
+    the two signed callbacks requires it. A candidate token reaches only that candidate's
+    records; x-role / x-user-id headers are ignored.
+security:
+  - bearerAuth: []
 servers:
   - url: http://localhost:4001
     description: Application Service
@@ -14,7 +24,45 @@ servers:
     description: Notification Service
   - url: http://localhost:4005
     description: Read Model Service
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    gatewaySignature:
+      type: apiKey
+      in: header
+      name: x-gateway-signature
+      description: hex HMAC-SHA256 of the JSON body with the gateway secret
 paths:
+  /auth/login:
+    post:
+      summary: Demo login for every role
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [username, password]
+                  properties:
+                    username: { type: string, enum: [controller, admin, helpdesk] }
+                    password: { type: string }
+                - type: object
+                  required: [rollNumber, dob]
+                  properties:
+                    rollNumber: { type: string, example: PH2026-DEMO-01 }
+                    dob: { type: string, format: date }
+      responses:
+        '200':
+          description: Signed token and the caller's role and subject
+        '401':
+          description: Invalid credentials
+        '429':
+          description: Too many failed attempts for this account
   /candidates:
     post:
       summary: Register a new candidate
@@ -58,8 +106,12 @@ paths:
           description: Payment initiated
   /payments/callback:
     post:
-      summary: Idempotent payment gateway callback
+      summary: Idempotent payment gateway callback (must carry x-gateway-signature)
+      security:
+        - gatewaySignature: []
       responses:
+        '401':
+          description: Missing or invalid gateway signature
         '200':
           description: Callback processed idempotently
   /objections:
@@ -195,6 +247,7 @@ paths:
   /departments/{deptId}/webhook:
     post:
       summary: Department selection webhook contract (signed with X-ParikshaHub-Signature)
+      security: []
       parameters:
         - name: deptId
           in: path

@@ -10,6 +10,8 @@ import {
   buildEvent,
   createQueue,
   QUEUES,
+  signToken,
+  signGatewayPayload,
 } from '@parikshahub/shared';
 
 const args = process.argv.slice(2);
@@ -19,6 +21,28 @@ const SEED = seedArg ? Number(seedArg.split('=')[1]) : 42;
 const TARGET = scenArg ? scenArg.split('=')[1] : 'all';
 
 const rng = createSeededRng(SEED);
+
+// The runner drives the system as the Controller of Examinations. Calls made
+// on a candidate's behalf use that candidate's own token instead.
+const realFetch = globalThis.fetch;
+const OPERATOR_AUTH = `Bearer ${signToken({ sub: 'scenario-runner', role: 'controller' })}`;
+globalThis.fetch = (input: string | URL | Request, init: RequestInit = {}) => {
+  const headers = new Headers(init.headers || {});
+  if (!headers.has('Authorization')) headers.set('Authorization', OPERATOR_AUTH);
+  return realFetch(input, { ...init, headers });
+};
+const asCandidate = (candidateId: string) => ({
+  Authorization: `Bearer ${signToken({ sub: candidateId, role: 'candidate' })}`,
+});
+/** A gateway callback, signed the way the gateway signs it. */
+const gatewayCallback = (body: Record<string, unknown>) => {
+  const raw = JSON.stringify(body);
+  return fetch(`${config.services.application}/payments/callback`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-gateway-signature': signGatewayPayload(raw) },
+    body: raw,
+  });
+};
 const prisma = getPrisma();
 const redis = getRedis();
 
@@ -144,20 +168,17 @@ async function runScenarios() {
     }).then((r) => r.json() as Promise<{ id: string }>);
 
     const txnId = `GW-${SEED}-1`;
-    await Promise.all([
-      fetch(`${config.services.application}/payments/callback`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paymentId: payInit.id, candidateId: c0, gatewayTxnId: txnId, status: 'SUCCESS' }),
-      }),
-      fetch(`${config.services.application}/payments/callback`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paymentId: payInit.id, candidateId: c0, gatewayTxnId: txnId, status: 'SUCCESS' }),
-      }),
-    ]);
+    const callback = { paymentId: payInit.id, candidateId: c0, gatewayTxnId: txnId, status: 'SUCCESS' };
+    await Promise.all([gatewayCallback(callback), gatewayCallback(callback)]);
+    // An unsigned "callback" (anyone on the internet) must not settle a fee.
+    const forged = await realFetch(`${config.services.application}/payments/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(callback),
+    });
+    assert.equal(forged.status, 401, 'Unsigned gateway callback must be rejected');
     const ledger = await fetch(`${config.services.application}/candidates/${c0}/ledger`, {
-      headers: { 'x-role': 'admin' },
+      headers: asCandidate(c0),
     }).then((r) => r.json() as Promise<{ entries: any[] }>);
     assert.equal(ledger.entries.filter((e) => e.entryType === 'EXAM_FEE').length, 1);
     console.log('PASS Scenario 1: Idempotent payment under duplicate callbacks');
@@ -199,7 +220,7 @@ async function runScenarios() {
 
     const statusChecks = await Promise.all(
       candidateIds.slice(0, 10).map((cid) =>
-        fetch(`${config.services.readModel}/admit-cards/${cid}`, { headers: { 'x-role': 'candidate', 'x-user-id': cid } })
+        fetch(`${config.services.readModel}/admit-cards/${cid}`, { headers: asCandidate(cid) })
       )
     );
     assert.ok(statusChecks.every((r) => r.status === 200 || r.status === 404));
@@ -242,7 +263,7 @@ async function runScenarios() {
     const cardBefore = await prisma.admitCard.findFirst({ where: { candidateId: cid }, orderBy: { version: 'desc' } });
     await fetch(`${config.services.application}/candidates/${cid}/photo`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', 'x-role': 'candidate', 'x-user-id': cid },
+      headers: { 'Content-Type': 'application/json', ...asCandidate(cid) },
       body: JSON.stringify({ photoData: 'updated-photo-bytes' }),
     });
     await pollUntil(async () => {
@@ -472,7 +493,7 @@ async function runScenarios() {
     }, 15000, 'read_svc result_views populated');
 
     const prePub = await fetch(`${config.services.readModel}/results/${sampleCand}`, {
-      headers: { 'x-role': 'candidate', 'x-user-id': sampleCand },
+      headers: asCandidate(sampleCand),
     });
     assert.equal(prePub.status, 403, 'Result must not be visible before announced minute');
 
@@ -495,7 +516,7 @@ async function runScenarios() {
       body: JSON.stringify({ advanceMs: 120000 }),
     });
     const postPub = await fetch(`${config.services.readModel}/results/${sampleCand}`, {
-      headers: { 'x-role': 'candidate', 'x-user-id': sampleCand },
+      headers: asCandidate(sampleCand),
     });
     assert.equal(postPub.status, 200, 'Result must be visible after announced minute');
 
@@ -543,6 +564,45 @@ async function runScenarios() {
     assert.deepEqual(beforeRebuild, afterRebuild, 'Rebuilt merit list must match published one exactly');
 
     console.log('PASS Scenarios 12, 13, 14, 17, 18: Publication gate, SMS->WhatsApp, Rev 2 + Dept recovery, v1/v2 events, Merit rebuild');
+  }
+
+  if (TARGET === 'all' || TARGET === 'privacy') {
+    // Invariant 10: nobody sees another candidate's details, photo, card or result.
+    const [a, b] = candidateIds;
+    const probes: Array<[string, string]> = [
+      ['candidate', `${config.services.application}/candidates/${b}`],
+      ['ledger', `${config.services.application}/candidates/${b}/ledger`],
+      ['admit card', `${config.services.readModel}/admit-cards/${b}`],
+      ['admit PDF', `${config.services.readModel}/admit-cards/${b}/download`],
+      ['result', `${config.services.readModel}/results/${b}`],
+    ];
+    for (const [label, url] of probes) {
+      const other = await realFetch(url, { headers: asCandidate(a) });
+      assert.equal(other.status, 403, `Candidate A must not read B's ${label}`);
+      const anon = await realFetch(url);
+      assert.equal(anon.status, 401, `Anonymous request must not read ${label}`);
+      const spoofed = await realFetch(url, { headers: { 'x-role': 'admin', 'x-user-id': b } });
+      assert.equal(spoofed.status, 401, `Spoofed x-role header must not read ${label}`);
+    }
+    const listAsCandidate = await realFetch(`${config.services.application}/candidates`, { headers: asCandidate(a) });
+    assert.equal(listAsCandidate.status, 403, 'Candidate must not list candidates');
+    const forgedToken = await realFetch(`${config.services.application}/candidates`, {
+      headers: { Authorization: `Bearer ${OPERATOR_AUTH.slice(7, -4)}AAAA` },
+    });
+    assert.equal(forgedToken.status, 401, 'Tampered token must be rejected');
+    const clockAsCandidate = await realFetch(`${config.services.application}/clock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...asCandidate(a) },
+      body: JSON.stringify({ advanceMs: 1 }),
+    });
+    assert.equal(clockAsCandidate.status, 403, 'Candidate must not move the clock');
+    const s3Anon = await realFetch(`${config.services.simulators}/s3/parikshahub/photos/${a}-v1.png`);
+    assert.equal(s3Anon.status, 403, 'Object store must refuse unsigned reads');
+    const notifs = await realFetch(`${config.services.notification}/notifications?candidateId=${b}`, {
+      headers: asCandidate(a),
+    }).then((r) => r.json() as Promise<{ notifications: Array<{ candidateId: string }> }>);
+    assert.ok(notifs.notifications.every((n) => n.candidateId === a), "Candidate must only see their own notifications");
+    console.log('PASS Invariant 10: candidate isolation, no anonymous/spoofed access, signed callbacks, private object store');
   }
 
   await checkAllInvariants();

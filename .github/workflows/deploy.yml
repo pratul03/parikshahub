@@ -61,8 +61,24 @@ jobs:
       - name: Build and restart backend stack on VM
         run: |
           SSLIP_HOST="$(echo '${{ secrets.VM_HOST }}' | tr '.' '-').sslip.io"
+          # Secrets are generated once on the server and never leave it. They
+          # live outside ~/parikshahub because rsync --delete clears that folder.
+          ssh -i ~/.ssh/vm_key "${{ secrets.VM_USER }}@${{ secrets.VM_HOST }}" '
+            if [ ! -f ~/.parikshahub.env ]; then
+              umask 077
+              {
+                echo "JWT_SECRET=$(openssl rand -hex 32)"
+                echo "GATEWAY_SECRET=$(openssl rand -hex 32)"
+                echo "HMAC_SECRET=$(openssl rand -hex 32)"
+                echo "S3_ACCESS_KEY=ph$(openssl rand -hex 8)"
+                echo "S3_SECRET_KEY=$(openssl rand -hex 24)"
+              } > ~/.parikshahub.env
+            fi
+          '
           ssh -i ~/.ssh/vm_key "${{ secrets.VM_USER }}@${{ secrets.VM_HOST }}" "
             cd ~/parikshahub &&
+            set -a && . ~/.parikshahub.env && set +a &&
+            export REQUIRE_SECRETS=1 &&
             SITE_ADDRESS=$SSLIP_HOST sudo -E docker compose up -d --build \
               postgres redis migrate simulators \
               application-service allocation-service admit-worker \

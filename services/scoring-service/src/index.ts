@@ -18,6 +18,10 @@ import {
   getObjectBuffer,
   QUEUES,
   type EventEnvelope,
+  authMiddleware,
+  requireRole,
+  STAFF_ROLES,
+  OPS_ROLES,
 } from '@parikshahub/shared';
 
 /** Serialises key changes, normalisation and publication against each other. */
@@ -38,13 +42,14 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(correlationMiddleware);
+app.use(authMiddleware);
 
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: SERVICE_NAME, timestamp: new Date().toISOString() });
 });
 
 // ==================== RESUMABLE SCAN BATCH UPLOAD (Scenario 7) ====================
-app.post('/scans/batches/init', async (req, res) => {
+app.post('/scans/batches/init', requireRole(...OPS_ROLES, 'hub'), async (req, res) => {
   const { hubId, batchChecksum, totalSheets } = req.body as {
     hubId: string;
     batchChecksum: string;
@@ -66,7 +71,7 @@ app.post('/scans/batches/init', async (req, res) => {
   res.status(201).json({ ...created, deduplicated: false });
 });
 
-app.post('/scans/batches/:batchId/chunk', async (req, res) => {
+app.post('/scans/batches/:batchId/chunk', requireRole(...OPS_ROLES, 'hub'), async (req, res) => {
   const { batchId } = req.params;
   const { chunkIndex, sheets } = req.body as {
     chunkIndex: number;
@@ -138,7 +143,7 @@ app.post('/scans/batches/:batchId/chunk', async (req, res) => {
   res.json({ ok: true, chunkIndex, enqueued });
 });
 
-app.post('/scans/batches/:batchId/complete', async (req, res) => {
+app.post('/scans/batches/:batchId/complete', requireRole(...OPS_ROLES, 'hub'), async (req, res) => {
   await prisma.scanBatch.update({
     where: { id: req.params.batchId },
     data: { status: 'COMPLETE' },
@@ -147,7 +152,7 @@ app.post('/scans/batches/:batchId/complete', async (req, res) => {
 });
 
 // ==================== ATTENDANCE SYNC (Scenario 15) ====================
-app.post('/attendance/sync', async (req, res) => {
+app.post('/attendance/sync', requireRole(...OPS_ROLES, 'hub'), async (req, res) => {
   const { records } = req.body as {
     records: Array<{
       candidateId: string;
@@ -205,12 +210,12 @@ app.post('/attendance/sync', async (req, res) => {
 });
 
 // ==================== HUMAN REVIEW QUEUE (Scenario 8) ====================
-app.get('/review-queue', async (_req, res) => {
+app.get('/review-queue', requireRole(...STAFF_ROLES), async (_req, res) => {
   const items = await prisma.reviewQueue.findMany({ orderBy: { createdAt: 'asc' } });
   res.json({ items });
 });
 
-app.post('/review-queue/:id/resolve', async (req, res) => {
+app.post('/review-queue/:id/resolve', requireRole('admin', 'controller', 'internal'), async (req, res) => {
   const { responses, resolvedBy = 'reviewer-1' } = req.body as {
     responses: Record<string, string>;
     resolvedBy?: string;
@@ -257,7 +262,7 @@ app.post('/review-queue/:id/resolve', async (req, res) => {
 });
 
 // ==================== ANSWER KEYS & RE-SCORING (Scenario 10) ====================
-app.post('/answer-keys', async (req, res) => {
+app.post('/answer-keys', requireRole('admin', 'controller', 'internal'), async (req, res) => {
   const { shiftId, version, keyType, answers } = req.body as {
     shiftId: string;
     version: number;
@@ -322,7 +327,7 @@ app.get('/scores/stats', async (_req, res) => {
 });
 
 // ==================== NORMALISATION ====================
-app.post('/normalisation/run', async (req, res) => {
+app.post('/normalisation/run', requireRole(...OPS_ROLES), async (req, res) => {
   const { reason = 'Standard normalisation', shiftBiasCorrection = {} } = (req.body || {}) as {
     reason?: string;
     shiftBiasCorrection?: Record<string, number>;
@@ -544,7 +549,7 @@ async function computeAndPersistMerit(
   return { totalRanked: ranked.length, selectedCount: selectionCutoff, normalisationVersion };
 }
 
-app.post('/results/publish', async (req, res) => {
+app.post('/results/publish', requireRole('controller', 'internal'), async (req, res) => {
   const { publishAt, reason = 'Official final result publication' } = (req.body || {}) as {
     publishAt?: string;
     reason?: string;
@@ -636,7 +641,7 @@ app.post('/results/publish', async (req, res) => {
   }
 });
 
-app.get('/merit', async (req, res) => {
+app.get('/merit', requireRole(...STAFF_ROLES), async (req, res) => {
   const rev = req.query.revision ? Number(req.query.revision) : null;
   let targetRev = rev;
   if (!targetRev) {
@@ -651,7 +656,7 @@ app.get('/merit', async (req, res) => {
 });
 
 // Scenario 18: Rebuild merit list from system's own history
-app.post('/merit/rebuild', async (_req, res) => {
+app.post('/merit/rebuild', requireRole(...OPS_ROLES), async (_req, res) => {
   try {
     const restoredRows = await prisma.$transaction(async (tx) => {
       await tx.meritList.deleteMany();
@@ -747,7 +752,7 @@ async function sweepStuckSheets(batch = 1000): Promise<number> {
   return stuck.length;
 }
 
-app.post('/scans/sweep', async (_req, res) => {
+app.post('/scans/sweep', requireRole(...OPS_ROLES), async (_req, res) => {
   res.json({ ok: true, reingested: await sweepStuckSheets() });
 });
 

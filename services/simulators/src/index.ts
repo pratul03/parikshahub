@@ -3,7 +3,17 @@ import cors from 'cors';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { config, correlationMiddleware, createLogger, verifyHmac } from '@parikshahub/shared';
+import {
+  config,
+  correlationMiddleware,
+  createLogger,
+  verifyHmac,
+  authMiddleware,
+  requireRole,
+  signToken,
+  signGatewayPayload,
+  OPS_ROLES,
+} from '@parikshahub/shared';
 
 const SERVICE_NAME = 'simulators';
 const PORT = Number(process.env.PORT || 4006);
@@ -16,6 +26,25 @@ app.use(cors());
 app.use('/s3', express.raw({ type: '*/*', limit: '20mb' }));
 app.use(express.json({ limit: '10mb' }));
 app.use(correlationMiddleware);
+app.use(authMiddleware);
+
+/** Vendor APIs (gateway, SMS, WhatsApp) are for ParikshaHub services and operators only. */
+const vendorAuth = requireRole(...OPS_ROLES);
+
+/**
+ * The object store holds photos, answer sheets and admit cards (Invariant 10),
+ * so it only answers requests signed with its access key, like S3 itself.
+ * We check the SigV4 credential scope names our access key; a stand-in for
+ * full signature verification, but it shuts out anonymous reads.
+ */
+app.use('/s3', (req, res, next) => {
+  const authz = req.header('authorization') || '';
+  if (!authz.includes(`Credential=${config.s3AccessKey}/`)) {
+    res.status(403).end();
+    return;
+  }
+  next();
+});
 
 // ==================== FAULT SWITCHES ====================
 export const faultConfig = {
@@ -44,7 +73,7 @@ app.get('/faults', (_req, res) => {
   res.json(faultConfig);
 });
 
-app.post('/faults', (req, res) => {
+app.post('/faults', requireRole(...OPS_ROLES), (req, res) => {
   Object.assign(faultConfig, req.body);
   res.json(faultConfig);
 });
@@ -95,7 +124,7 @@ app.get('/s3/:bucket/*', (req, res) => {
 });
 
 // ==================== PAYMENT GATEWAY SIMULATOR ====================
-app.post('/payment-gateway/pay', async (req, res) => {
+app.post('/payment-gateway/pay', vendorAuth, async (req, res) => {
   const { paymentId, candidateId, callbackUrl } = req.body as {
     paymentId: string;
     candidateId: string;
@@ -108,10 +137,11 @@ app.post('/payment-gateway/pay', async (req, res) => {
   });
 
   const sendCb = async () => {
+    const body = JSON.stringify({ paymentId, candidateId, gatewayTxnId, status: 'SUCCESS' });
     await fetch(callbackUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ paymentId, candidateId, gatewayTxnId, status: 'SUCCESS' }),
+      headers: { 'Content-Type': 'application/json', 'x-gateway-signature': signGatewayPayload(body) },
+      body,
     }).catch(() => {});
   };
 
@@ -123,14 +153,14 @@ app.post('/payment-gateway/pay', async (req, res) => {
   res.json({ accepted: true, paymentId, gatewayTxnId });
 });
 
-app.get('/payment-gateway/status/:paymentId', (req, res) => {
+app.get('/payment-gateway/status/:paymentId', vendorAuth, (req, res) => {
   const entry = paymentStore.get(req.params.paymentId);
   if (!entry) return res.json({ status: 'PENDING' });
   res.json(entry);
 });
 
 // ==================== SMS VENDOR SIMULATOR (100/sec + silent drops) ====================
-app.post('/sms/send', (req, res) => {
+app.post('/sms/send', vendorAuth, (req, res) => {
   const now = Date.now();
   while (smsTimestamps.length > 0 && now - smsTimestamps[0] > 1000) {
     smsTimestamps.shift();
@@ -159,14 +189,14 @@ app.post('/sms/send', (req, res) => {
   res.json({ accepted: true, msgId });
 });
 
-app.get('/sms/status/:msgId', (req, res) => {
+app.get('/sms/status/:msgId', vendorAuth, (req, res) => {
   const entry = smsStore.get(req.params.msgId);
   if (!entry) return res.status(404).json({ error: 'Not found' });
   res.json({ msgId: req.params.msgId, status: entry.status });
 });
 
 // ==================== WHATSAPP VENDOR SIMULATOR ====================
-app.post('/whatsapp/send', (req, res) => {
+app.post('/whatsapp/send', vendorAuth, (req, res) => {
   const { phone, message, clientRef } = req.body as { phone: string; message: string; clientRef?: string };
   if (clientRef && waByClientRef.has(clientRef)) {
     return res.json({ accepted: true, msgId: waByClientRef.get(clientRef), status: 'DELIVERED', duplicate: true });
@@ -203,12 +233,12 @@ app.post('/departments/:deptId/webhook', (req, res) => {
   res.json({ ok: true, deptId, verified: true });
 });
 
-app.get('/departments/:deptId/received', (req, res) => {
+app.get('/departments/:deptId/received', requireRole(...OPS_ROLES, 'helpdesk'), (req, res) => {
   res.json({ deptId: req.params.deptId, deliveries: deptReceived.get(req.params.deptId) || [] });
 });
 
 // ==================== SCANNING HUB SIMULATOR ====================
-app.post('/scanning-hub/upload-batch', async (req, res) => {
+app.post('/scanning-hub/upload-batch', requireRole(...OPS_ROLES), async (req, res) => {
   const {
     hubId,
     batchChecksum,
@@ -223,12 +253,17 @@ app.post('/scanning-hub/upload-batch', async (req, res) => {
     uploadTwice?: boolean;
   };
 
+  // The hub authenticates to ParikshaHub as itself, with the hub role.
+  const hubHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${signToken({ sub: `hub:${hubId}`, role: 'hub' }, 3600)}`,
+  };
   const mid = Math.ceil(sheets.length / 2);
   const chunks = [sheets.slice(0, mid), sheets.slice(mid)].filter((c) => c.length > 0);
 
   const initRes = await fetch(`${config.services.scoring}/scans/batches/init`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: hubHeaders,
     body: JSON.stringify({ hubId, batchChecksum, totalSheets: sheets.length }),
   });
   const batch = (await initRes.json()) as { id: string; uploaded_chunks?: number[] };
@@ -237,7 +272,7 @@ app.post('/scanning-hub/upload-batch', async (req, res) => {
   if (chunks[0]) {
     await fetch(`${config.services.scoring}/scans/batches/${batch.id}/chunk`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: hubHeaders,
       body: JSON.stringify({ chunkIndex: 0, sheets: chunks[0] }),
     });
   }
@@ -253,17 +288,17 @@ app.post('/scanning-hub/upload-batch', async (req, res) => {
   for (let i = 1; i < chunks.length; i++) {
     await fetch(`${config.services.scoring}/scans/batches/${batch.id}/chunk`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: hubHeaders,
       body: JSON.stringify({ chunkIndex: i, sheets: chunks[i] }),
     });
   }
 
-  await fetch(`${config.services.scoring}/scans/batches/${batch.id}/complete`, { method: 'POST' });
+  await fetch(`${config.services.scoring}/scans/batches/${batch.id}/complete`, { method: 'POST', headers: hubHeaders });
 
   if (uploadTwice) {
     const dupInit = await fetch(`${config.services.scoring}/scans/batches/init`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: hubHeaders,
       body: JSON.stringify({ hubId, batchChecksum, totalSheets: sheets.length }),
     });
     const dupBatch = (await dupInit.json()) as { id: string; deduplicated: boolean };

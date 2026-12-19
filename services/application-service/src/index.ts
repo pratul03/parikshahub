@@ -1,6 +1,6 @@
 import express from 'express';
 import cors from 'cors';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   config,
   correlationMiddleware,
@@ -16,6 +16,17 @@ import {
   getTraceSteps,
   recordTraceStep,
   getCorrelationId,
+  getRedis,
+  authMiddleware,
+  requireRole,
+  requireCandidateAccess,
+  canAccessCandidate,
+  signToken,
+  internalAuthHeaders,
+  verifyGatewaySignature,
+  STAFF_ROLES,
+  OPS_ROLES,
+  type Role,
 } from '@parikshahub/shared';
 
 const SERVICE_NAME = 'application-service';
@@ -27,13 +38,73 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
 app.use(correlationMiddleware);
+app.use(authMiddleware);
 
-function checkCandidateAccess(req: express.Request, targetCandidateId: string): boolean {
-  const role = req.header('x-role') || 'anonymous';
-  const userId = req.header('x-user-id') || '';
-  if (['admin', 'controller', 'helpdesk', 'internal'].includes(role)) return true;
-  return role === 'candidate' && userId === targetCandidateId;
+function safeEqual(a: string, b: string): boolean {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
 }
+
+const LOGIN_MAX_FAILURES = 10;
+const LOGIN_WINDOW_SECONDS = 15 * 60;
+
+/**
+ * Demo login for every role. Staff sign in with a username and password from
+ * DEMO_USERS; a candidate signs in with roll number and date of birth, the
+ * way exam portals usually do. Failed attempts are counted per account in
+ * Redis so a date of birth cannot be brute-forced.
+ */
+app.post('/auth/login', async (req, res) => {
+  const { username, password, rollNumber, dob } = (req.body || {}) as {
+    username?: string;
+    password?: string;
+    rollNumber?: string;
+    dob?: string;
+  };
+  const account = String(username || rollNumber || '').trim();
+  if (!account) return res.status(400).json({ error: 'username/password or rollNumber/dob required' });
+
+  const redis = getRedis();
+  const failKey = `auth:fail:${account.toLowerCase()}`;
+  const failures = Number(await redis.get(failKey)) || 0;
+  if (failures >= LOGIN_MAX_FAILURES) {
+    return res.status(429).json({ error: 'Too many failed attempts; try again later' });
+  }
+  const fail = async () => {
+    await redis.multi().incr(failKey).expire(failKey, LOGIN_WINDOW_SECONDS).exec();
+    return res.status(401).json({ error: 'Invalid credentials' });
+  };
+
+  if (username) {
+    const expected = config.demoUsers[username];
+    if (!expected || !password || !safeEqual(password, expected)) return fail();
+    if (!['controller', 'admin', 'helpdesk'].includes(username)) return fail();
+    await redis.del(failKey);
+    const role = username as Role;
+    return res.json({
+      token: signToken({ sub: `staff:${username}`, role, name: username }),
+      role,
+      sub: `staff:${username}`,
+      name: username,
+    });
+  }
+
+  const cand = await prisma.candidate.findUnique({ where: { rollNumber: account } });
+  if (!cand || !dob || cand.dob.toISOString().slice(0, 10) !== String(dob).slice(0, 10)) return fail();
+  await redis.del(failKey);
+  return res.json({
+    token: signToken({ sub: cand.id, role: 'candidate', name: cand.name }),
+    role: 'candidate',
+    sub: cand.id,
+    rollNumber: cand.rollNumber,
+    name: cand.name,
+  });
+});
+
+app.get('/auth/me', requireRole('candidate', 'helpdesk', 'controller', 'admin', 'hub', 'internal'), (req, res) => {
+  res.json(req.auth);
+});
 
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: SERVICE_NAME, timestamp: new Date().toISOString() });
@@ -44,7 +115,7 @@ app.get('/clock', async (_req, res) => {
   res.json({ virtualNow: now.toISOString() });
 });
 
-app.post('/clock', async (req, res) => {
+app.post('/clock', requireRole(...OPS_ROLES), async (req, res) => {
   const { virtualNow, advanceMs } = req.body as { virtualNow?: string | null; advanceMs?: number };
   if (typeof advanceMs === 'number') {
     const next = await advanceVirtualClockMs(advanceMs);
@@ -54,7 +125,7 @@ app.post('/clock', async (req, res) => {
   res.json({ virtualNow: next.toISOString() });
 });
 
-app.get('/trace/:correlationId', async (req, res) => {
+app.get('/trace/:correlationId', requireRole(...STAFF_ROLES), async (req, res) => {
   const steps = await getTraceSteps(req.params.correlationId);
   res.json({ correlationId: req.params.correlationId, steps });
 });
@@ -142,11 +213,7 @@ app.post('/candidates', async (req, res) => {
   }
 });
 
-app.get('/candidates', async (req, res) => {
-  const role = req.header('x-role') || 'anonymous';
-  if (!['admin', 'controller', 'helpdesk', 'internal'].includes(role)) {
-    return res.status(403).json({ error: 'Forbidden: only staff can list candidates' });
-  }
+app.get('/candidates', requireRole(...STAFF_ROLES), async (req, res) => {
   const limit = Math.min(Number(req.query.limit || 50), 500);
   const offset = Number(req.query.offset || 0);
   const candidates = await prisma.candidate.findMany({
@@ -157,19 +224,13 @@ app.get('/candidates', async (req, res) => {
   res.json({ candidates, count: candidates.length });
 });
 
-app.get('/candidates/:id', async (req, res) => {
-  if (!checkCandidateAccess(req, req.params.id)) {
-    return res.status(403).json({ error: 'Forbidden: cannot access another candidate details' });
-  }
+app.get('/candidates/:id', requireCandidateAccess('id'), async (req, res) => {
   const candidate = await prisma.candidate.findUnique({ where: { id: req.params.id } });
   if (!candidate) return res.status(404).json({ error: 'Candidate not found' });
   res.json(candidate);
 });
 
-app.put('/candidates/:id/photo', async (req, res) => {
-  if (!checkCandidateAccess(req, req.params.id)) {
-    return res.status(403).json({ error: 'Forbidden' });
-  }
+app.put('/candidates/:id/photo', requireCandidateAccess('id'), async (req, res) => {
   const { photoData = `updated-photo-${Date.now()}` } = req.body;
   try {
     const updated = await prisma.$transaction(async (tx) => {
@@ -204,6 +265,8 @@ app.put('/candidates/:id/photo', async (req, res) => {
 
 app.post('/payments/initiate', async (req, res) => {
   const { candidateId, idempotencyKey } = req.body as { candidateId: string; idempotencyKey?: string };
+  if (!req.auth) return res.status(401).json({ error: 'Authentication required' });
+  if (!canAccessCandidate(req, candidateId)) return res.status(403).json({ error: 'Forbidden' });
   const idemKey = idempotencyKey || `exam-fee-${candidateId}`;
   try {
     const result = await prisma.$transaction(async (tx) => {
@@ -234,7 +297,11 @@ app.post('/payments/initiate', async (req, res) => {
     if (result.created && req.body.triggerSimulator) {
       fetch(`${config.services.simulators}/payment-gateway/pay`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-correlation-id': getCorrelationId() },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-correlation-id': getCorrelationId(),
+          ...internalAuthHeaders(SERVICE_NAME),
+        },
         body: JSON.stringify({
           paymentId: result.payment.id,
           candidateId,
@@ -250,84 +317,96 @@ app.post('/payments/initiate', async (req, res) => {
   }
 });
 
-app.post('/payments/callback', async (req, res) => {
-  const { paymentId, candidateId, gatewayTxnId, status } = req.body as {
-    paymentId: string;
-    candidateId: string;
-    gatewayTxnId: string;
-    status: 'SUCCESS' | 'FAILED';
-  };
+interface GatewayResult {
+  paymentId: string;
+  candidateId: string;
+  gatewayTxnId: string;
+  status: 'SUCCESS' | 'FAILED';
+}
 
-  try {
-    const found = await prisma.$transaction(async (tx) => {
-      const cand = await tx.candidate.findUnique({ where: { id: candidateId } });
-      if (!cand) return false;
+/**
+ * Applies a gateway outcome, from a callback or a status query. Idempotent:
+ * UNIQUE(entry_type, reference_id) on the ledger means the fee is recorded
+ * once however many times, and in whatever order, the gateway reports it.
+ */
+async function applyGatewayResult({ paymentId, candidateId, gatewayTxnId, status }: GatewayResult): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    const payment = await tx.payment.findUnique({ where: { id: paymentId } });
+    // The gateway may only settle a payment we initiated, for that candidate.
+    if (!payment || payment.candidateId !== candidateId) return false;
 
-      // Guard against out-of-order FAILED callback overwriting SUCCESS
-      await tx.payment.updateMany({
-        where: { id: paymentId, status: { not: 'SUCCESS' } },
-        data: {
-          status,
-          gatewayTxnId,
-          updatedAt: new Date(),
-        },
-      });
-
-      if (status === 'SUCCESS') {
-        // Invariant 1: UNIQUE (entryType, referenceId) prevents double charging
-        const ledger = await tx.ledgerEntry.createMany({
-          data: [
-            {
-              id: randomUUID(),
-              candidateId,
-              entryType: 'EXAM_FEE',
-              referenceId: candidateId,
-              amountPaise: 50000,
-            },
-          ],
-          skipDuplicates: true,
-        });
-
-        if (ledger.count > 0) {
-          await tx.candidate.update({ where: { id: candidateId }, data: { feeStatus: 'PAID' } });
-          await insertOutboxEvent(tx, 'app_svc', SERVICE_NAME, 'FeePaid', {
-            candidateId,
-            paymentId,
-            gatewayTxnId,
-            amountPaise: 50000,
-          });
-        }
-      }
-      return true;
+    // Guard against out-of-order FAILED callback overwriting SUCCESS
+    await tx.payment.updateMany({
+      where: { id: paymentId, status: { not: 'SUCCESS' } },
+      data: { status, gatewayTxnId, updatedAt: new Date() },
     });
 
-    if (!found) return res.status(404).json({ error: 'Candidate not found' });
+    if (status === 'SUCCESS') {
+      // Invariant 1: UNIQUE (entryType, referenceId) prevents double charging
+      const ledger = await tx.ledgerEntry.createMany({
+        data: [
+          {
+            id: randomUUID(),
+            candidateId,
+            entryType: 'EXAM_FEE',
+            referenceId: candidateId,
+            amountPaise: 50000,
+          },
+        ],
+        skipDuplicates: true,
+      });
+
+      if (ledger.count > 0) {
+        await tx.candidate.update({ where: { id: candidateId }, data: { feeStatus: 'PAID' } });
+        await insertOutboxEvent(tx, 'app_svc', SERVICE_NAME, 'FeePaid', {
+          candidateId,
+          paymentId,
+          gatewayTxnId,
+          amountPaise: 50000,
+        });
+      }
+    }
+    return true;
+  });
+}
+
+/**
+ * Gateway callback. Only the gateway can call it: the body must carry the
+ * gateway's HMAC in x-gateway-signature, otherwise anyone could mark a fee paid.
+ */
+app.post('/payments/callback', async (req, res) => {
+  const signature = req.header('x-gateway-signature') || '';
+  if (!verifyGatewaySignature(JSON.stringify(req.body), signature)) {
+    return res.status(401).json({ error: 'Invalid gateway signature' });
+  }
+  const { status } = req.body as GatewayResult;
+  try {
+    const found = await applyGatewayResult(req.body as GatewayResult);
+    if (!found) return res.status(404).json({ error: 'Payment not found for candidate' });
     res.json({ ok: true, idempotent: true, status });
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 
-app.post('/payments/:paymentId/reconcile', async (req, res) => {
+app.post('/payments/:paymentId/reconcile', requireRole(...OPS_ROLES, 'helpdesk'), async (req, res) => {
   const payment = await prisma.payment.findUnique({ where: { id: req.params.paymentId } });
   if (!payment) return res.status(404).json({ error: 'Payment not found' });
 
-  const gwRes = await fetch(`${config.services.simulators}/payment-gateway/status/${payment.id}`);
+  const gwRes = await fetch(`${config.services.simulators}/payment-gateway/status/${payment.id}`, {
+    headers: internalAuthHeaders(SERVICE_NAME),
+  });
   if (!gwRes.ok) return res.status(502).json({ error: 'Gateway status query failed' });
   const gwData = (await gwRes.json()) as { status: 'SUCCESS' | 'FAILED' | 'PENDING'; gatewayTxnId?: string };
 
   if (gwData.status === 'SUCCESS' && payment.status !== 'SUCCESS') {
-    const cbRes = await fetch(`http://localhost:${PORT}/payments/callback`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-correlation-id': getCorrelationId() },
-      body: JSON.stringify({
-        paymentId: payment.id,
-        candidateId: payment.candidateId,
-        gatewayTxnId: gwData.gatewayTxnId || `reconciled-${payment.id}`,
-        status: 'SUCCESS',
-      }),
+    await applyGatewayResult({
+      paymentId: payment.id,
+      candidateId: payment.candidateId,
+      gatewayTxnId: gwData.gatewayTxnId || `reconciled-${payment.id}`,
+      status: 'SUCCESS',
     });
-    return res.json({ reconciled: true, gatewayStatus: gwData.status, callbackResult: await cbRes.json() });
+    return res.json({ reconciled: true, gatewayStatus: gwData.status });
   }
 
   res.json({ reconciled: false, localStatus: payment.status, gatewayStatus: gwData.status });
@@ -335,6 +414,8 @@ app.post('/payments/:paymentId/reconcile', async (req, res) => {
 
 app.post('/objections', async (req, res) => {
   const { candidateId, shiftId, questionNo, proposedAnswer, reason } = req.body;
+  if (!req.auth) return res.status(401).json({ error: 'Authentication required' });
+  if (!canAccessCandidate(req, candidateId)) return res.status(403).json({ error: 'Forbidden' });
   const objectionId = randomUUID();
   try {
     const obj = await prisma.$transaction(async (tx) => {
@@ -381,7 +462,7 @@ app.post('/objections', async (req, res) => {
   }
 });
 
-app.post('/objections/:id/resolve', async (req, res) => {
+app.post('/objections/:id/resolve', requireRole('admin', 'controller', 'internal'), async (req, res) => {
   const { status } = req.body as { status: 'UPHELD' | 'REJECTED' };
   try {
     const updated = await prisma.$transaction(async (tx) => {
@@ -425,10 +506,7 @@ app.post('/objections/:id/resolve', async (req, res) => {
   }
 });
 
-app.get('/candidates/:id/ledger', async (req, res) => {
-  if (!checkCandidateAccess(req, req.params.id)) {
-    return res.status(403).json({ error: 'Forbidden' });
-  }
+app.get('/candidates/:id/ledger', requireCandidateAccess('id'), async (req, res) => {
   const entries = await prisma.ledgerEntry.findMany({
     where: { candidateId: req.params.id },
     orderBy: { createdAt: 'asc' },
@@ -436,7 +514,7 @@ app.get('/candidates/:id/ledger', async (req, res) => {
   res.json({ entries });
 });
 
-app.get('/objections', async (_req, res) => {
+app.get('/objections', requireRole(...STAFF_ROLES), async (_req, res) => {
   const objections = await prisma.objection.findMany({
     orderBy: { createdAt: 'desc' },
     take: 200,

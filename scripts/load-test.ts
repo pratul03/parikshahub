@@ -1,4 +1,4 @@
-import { config, getPrisma } from '@parikshahub/shared';
+import { config, getPrisma, signToken } from '@parikshahub/shared';
 
 const prisma = getPrisma();
 
@@ -7,6 +7,13 @@ function percentile(sorted: number[], p: number): number {
   const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
   return Math.round(sorted[idx] * 100) / 100;
 }
+
+// Each lookup is made with that candidate's own token, as on result day.
+const tokens = new Map<string, string>();
+const authFor = (cid: string) => {
+  if (!tokens.has(cid)) tokens.set(cid, `Bearer ${signToken({ sub: cid, role: 'candidate' })}`);
+  return tokens.get(cid)!;
+};
 
 async function runStage(candidateIds: string[], concurrency: number, totalRequests: number) {
   const latencies: number[] = [];
@@ -22,7 +29,7 @@ async function runStage(candidateIds: string[], concurrency: number, totalReques
       const t0 = performance.now();
       try {
         const res = await fetch(`${config.services.readModel}/results/${cid}`, {
-          headers: { 'x-role': 'candidate', 'x-user-id': cid },
+          headers: { Authorization: authFor(cid) },
         });
         if (!res.ok) errors++;
         await res.arrayBuffer();

@@ -9,3 +9,4 @@ export * from './db.js';
 export * from './events.js';
 export * from './outbox.js';
 export * from './queues.js';
+export * from './auth.js';

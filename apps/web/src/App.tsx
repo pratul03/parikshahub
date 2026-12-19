@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ScenariosPanel } from './ScenariosPanel';
+import { Login } from './Login';
+import { loadSession, saveSession, type Session } from './session';
 
 const host = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
 const isProxied =
@@ -15,11 +17,45 @@ const API = {
   sim: import.meta.env.VITE_SIM_URL || (isProxied ? '/api/sim' : `http://${host}:4006`),
 };
 
-type Role = 'controller' | 'admin' | 'candidate' | 'helpdesk';
+type Tab = 'ops' | 'scenarios' | 'candidate' | 'review' | 'qr' | 'trace';
+
+/** Which tabs each role may open; the services enforce the same rules. */
+const TABS_BY_ROLE: Record<Session['role'], Tab[]> = {
+  controller: ['ops', 'scenarios', 'candidate', 'review', 'qr', 'trace'],
+  admin: ['ops', 'scenarios', 'candidate', 'review', 'qr', 'trace'],
+  helpdesk: ['candidate', 'review', 'qr', 'trace'],
+  candidate: ['candidate', 'qr'],
+};
 
 export default function App() {
-  const [role, setRole] = useState<Role>('controller');
-  const [tab, setTab] = useState<'ops' | 'scenarios' | 'candidate' | 'review' | 'qr' | 'trace'>('ops');
+  const [session, setSession] = useState<Session | null>(() => loadSession());
+  if (!session) {
+    return (
+      <Login
+        appApi={API.app}
+        onLogin={(s) => {
+          saveSession(s);
+          setSession(s);
+        }}
+      />
+    );
+  }
+  return (
+    <Console
+      session={session}
+      onLogout={() => {
+        saveSession(null);
+        setSession(null);
+      }}
+    />
+  );
+}
+
+function Console({ session, onLogout }: { session: Session; onLogout: () => void }) {
+  const role = session.role;
+  const isStaff = role !== 'candidate';
+  const allowedTabs = TABS_BY_ROLE[role];
+  const [tab, setTab] = useState<Tab>(allowedTabs[0]);
   const [virtualNow, setVirtualNow] = useState<string>('');
   const [candidates, setCandidates] = useState<any[]>([]);
   const [selectedCandidateId, setSelectedCandidateId] = useState<string>('');
@@ -41,9 +77,13 @@ export default function App() {
     try {
       const [clk, cands, ctrs, rq, flt] = await Promise.all([
         fetch(`${API.app}/clock`).then((r) => r.json()),
-        fetch(`${API.app}/candidates?limit=50`, { headers: { 'x-role': 'admin' } }).then((r) => r.json()),
+        isStaff
+          ? fetch(`${API.app}/candidates?limit=50`).then((r) => r.json())
+          : fetch(`${API.app}/candidates/${session.sub}`)
+              .then((r) => r.json())
+              .then((c) => ({ candidates: c.id ? [c] : [] })),
         fetch(`${API.alloc}/centres`).then((r) => r.json()),
-        fetch(`${API.scoring}/review-queue`).then((r) => r.json()),
+        isStaff ? fetch(`${API.scoring}/review-queue`).then((r) => r.json()) : Promise.resolve({ items: [] }),
         fetch(`${API.sim}/faults`).then((r) => r.json()),
       ]);
       setVirtualNow(clk.virtualNow || '');
@@ -64,14 +104,13 @@ export default function App() {
 
   async function loadCandidateViews(cid: string) {
     if (!cid) return;
-    const headers = { 'x-role': 'candidate', 'x-user-id': cid };
     const [adm, pubStatus] = await Promise.all([
-      fetch(`${API.read}/admit-cards/${cid}`, { headers }).then((r) => r.json()),
+      fetch(`${API.read}/admit-cards/${cid}`).then((r) => r.json()),
       fetch(`${API.read}/publication-status`).then((r) => r.json()),
     ]);
     setAdmitView(adm);
     if (pubStatus.published) {
-      const res = await fetch(`${API.read}/results/${cid}`, { headers }).then((r) => r.json());
+      const res = await fetch(`${API.read}/results/${cid}`).then((r) => r.json());
       setResultView(res);
     } else {
       setResultView({
@@ -116,17 +155,12 @@ export default function App() {
             <div className="clock-pill" title="System Virtual Clock">
               Clock: {virtualNow ? new Date(virtualNow).toLocaleString() : 'loading...'}
             </div>
-            <select
-              className="select"
-              value={role}
-              onChange={(e) => setRole(e.target.value as Role)}
-              style={{ background: '#1e293b', color: '#fff', borderColor: '#334155' }}
-            >
-              <option value="controller">Role: Controller</option>
-              <option value="admin">Role: Admin / Expert</option>
-              <option value="candidate">Role: Candidate</option>
-              <option value="helpdesk">Role: Helpdesk</option>
-            </select>
+            <span className="clock-pill" title={session.sub}>
+              {session.name || session.sub} · {role}
+            </span>
+            <button className="btn btn-secondary btn-sm" onClick={onLogout}>
+              Sign out
+            </button>
             <button className="btn btn-secondary btn-sm" onClick={() => void refreshAll()}>
               Refresh
             </button>
@@ -172,7 +206,9 @@ export default function App() {
             ['review', `Human Review Queue (${openReviewCount})`],
             ['qr', 'QR Verification'],
             ['trace', 'Trace Inspector'],
-          ].map(([id, label]) => (
+          ]
+            .filter(([id]) => allowedTabs.includes(id as Tab))
+            .map(([id, label]) => (
             <button key={id} className={`tab-btn ${tab === id ? 'active' : ''}`} onClick={() => setTab(id as any)}>
               {label}
             </button>
@@ -406,11 +442,7 @@ export default function App() {
                   onClick={async () => {
                     const r = await fetch(`${API.app}/candidates/${selectedCandidateId}/photo`, {
                       method: 'PUT',
-                      headers: {
-                        'Content-Type': 'application/json',
-                        'x-role': 'candidate',
-                        'x-user-id': selectedCandidateId,
-                      },
+                      headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ photoData: `new-photo-${Date.now()}` }),
                     }).then((x) => x.json());
                     appendLog(`Photo updated -> v${r.photoVersion} (priority admit card queued)`);

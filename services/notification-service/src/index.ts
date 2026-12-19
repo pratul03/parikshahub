@@ -17,6 +17,11 @@ import {
   getVirtualNow,
   QUEUES,
   type EventEnvelope,
+  authMiddleware,
+  requireRole,
+  internalAuthHeaders,
+  STAFF_ROLES,
+  OPS_ROLES,
 } from '@parikshahub/shared';
 
 const SERVICE_NAME = 'notification-service';
@@ -32,20 +37,25 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 app.use(correlationMiddleware);
+app.use(authMiddleware);
 
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: SERVICE_NAME, timestamp: new Date().toISOString() });
 });
 
 app.get('/notifications', async (req, res) => {
-  const candidateId = req.query.candidateId as string | undefined;
+  if (!req.auth) return res.status(401).json({ error: 'Authentication required' });
+  const isStaff = STAFF_ROLES.includes(req.auth.role);
+  // A candidate sees only their own notifications, whatever they ask for.
+  const candidateId = isStaff ? (req.query.candidateId as string | undefined) : req.auth.sub;
+  if (!isStaff && req.auth.role !== 'candidate') return res.status(403).json({ error: 'Forbidden' });
   const notifications = candidateId
     ? await prisma.notification.findMany({ where: { candidateId }, orderBy: { createdAt: 'desc' } })
     : await prisma.notification.findMany({ orderBy: { createdAt: 'desc' }, take: 200 });
   res.json({ notifications });
 });
 
-app.get('/departments/deliveries', async (_req, res) => {
+app.get('/departments/deliveries', requireRole(...STAFF_ROLES), async (_req, res) => {
   const deliveries = await prisma.departmentDelivery.findMany({ orderBy: { createdAt: 'desc' }, take: 200 });
   res.json({ deliveries });
 });
@@ -69,7 +79,9 @@ async function reconcileSms(limit = 500): Promise<{ checked: number; silentDrops
 
   for (const row of sentRows) {
     if (!row.vendorMsgId) continue;
-    const statusRes = await fetch(`${config.services.simulators}/sms/status/${row.vendorMsgId}`).catch(() => null);
+    const statusRes = await fetch(`${config.services.simulators}/sms/status/${row.vendorMsgId}`, {
+      headers: internalAuthHeaders(SERVICE_NAME),
+    }).catch(() => null);
     if (!statusRes || !statusRes.ok) continue;
     const statusData = (await statusRes.json()) as { status: 'DELIVERED' | 'DROPPED' | 'PENDING' };
     if (statusData.status === 'DELIVERED') {
@@ -106,14 +118,14 @@ async function reconcileSms(limit = 500): Promise<{ checked: number; silentDrops
   return { checked: sentRows.length, silentDrops, fallbacksQueued };
 }
 
-app.post('/notifications/reconcile-sms', async (_req, res) => {
+app.post('/notifications/reconcile-sms', requireRole(...OPS_ROLES), async (_req, res) => {
   const result = await reconcileSms(5000);
   await dispatchDueNotifications();
   res.json({ ok: true, ...result });
 });
 
 /** Operator shortcut: retry every undelivered department webhook now instead of waiting for its back-off. */
-app.post('/departments/retry-failed', async (_req, res) => {
+app.post('/departments/retry-failed', requireRole(...OPS_ROLES), async (_req, res) => {
   const reset = await prisma.departmentDelivery.updateMany({
     where: { status: 'FAILED' },
     data: { nextAttemptAt: null, updatedAt: new Date() },
@@ -250,7 +262,7 @@ function startWorkers() {
       // before we record SENT, the retry is deduplicated by the vendor.
       const res = await fetch(`${config.services.simulators}/sms/send`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...internalAuthHeaders(SERVICE_NAME) },
         body: JSON.stringify({ phone, message: payload.message, clientRef: notificationId }),
       });
       if (!res.ok) throw new Error(`SMS vendor error: ${res.status}`);
@@ -280,7 +292,7 @@ function startWorkers() {
       const phone = contact?.phone || '9999999999';
       const res = await fetch(`${config.services.simulators}/whatsapp/send`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...internalAuthHeaders(SERVICE_NAME) },
         body: JSON.stringify({ phone, message: payload.message, clientRef: notificationId }),
       });
       if (!res.ok) throw new Error(`WhatsApp vendor error: ${res.status}`);

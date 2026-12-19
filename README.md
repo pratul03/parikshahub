@@ -47,11 +47,18 @@ pnpm exec tsx services/scoring-service/src/worker.ts
 ```
 
 ## Demo Logins / Roles
-The UI (`http://localhost:3000`) includes a **Demo Role** selector in the header (no password required in dev mode):
-- `Controller of Exams` — run allocation, cancel centres, trigger admit cards, publish results, control virtual clock
-- `Admin / Expert` — resolve human review queue, manage answer keys, inspect simulator faults & traces
-- `Candidate` — switch between 20 seeded demo candidates (`PH2026-...`), update photo, view admit card & results
-- `Helpdesk` — inspect candidate status, QR verification, and correlation traces
+Sign in on the UI (`http://localhost:3000`, or the live URL). Every API call carries a signed token (HS256, 12 h); services ignore any `x-role` header.
+
+| Role | Sign in with | Can do |
+|---|---|---|
+| Controller of Examinations | `controller` / `controller-demo-2026` | Allocation, centre cancellation, admit cards, normalisation, publication, virtual clock, simulator faults |
+| Admin / Subject Expert | `admin` / `admin-demo-2026` | Answer keys, review queue, objections, everything operational except publishing |
+| Helpdesk | `helpdesk` / `helpdesk-demo-2026` | Read any candidate's status, admit card, result, traces; no changes |
+| Candidate | Roll number `PH2026-DEMO-01`, date of birth `1998-08-15` | Their own record, admit card, result and notifications only |
+
+Any seeded candidate can sign in with their roll number and date of birth (a helpdesk login can look them up). Ten failed attempts lock an account for 15 minutes. Staff passwords come from `DEMO_USERS` (`username:password,...`) and can be changed per deployment.
+
+**Secrets.** `JWT_SECRET`, `GATEWAY_SECRET`, `HMAC_SECRET` and `S3_ACCESS_KEY`/`S3_SECRET_KEY` default to public development values so `docker compose up` works with no setup. The deploy workflow generates real ones once on the server (`~/.parikshahub.env`, never committed) and sets `REQUIRE_SECRETS=1`, which makes every service refuse to start with the defaults.
 
 ## Links
 - **GitHub Repository**: https://github.com/pratul03/parikshahub

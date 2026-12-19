@@ -11,6 +11,9 @@ import {
   withIdempotentEvent,
   getObjectBuffer,
   type EventEnvelope,
+  authMiddleware,
+  requireCandidateAccess,
+  STAFF_ROLES,
 } from '@parikshahub/shared';
 
 const SERVICE_NAME = 'read-model-service';
@@ -23,13 +26,7 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 app.use(correlationMiddleware);
-
-function checkCandidateAccess(req: express.Request, targetCandidateId: string): boolean {
-  const role = req.header('x-role') || 'anonymous';
-  const userId = req.header('x-user-id') || '';
-  if (['admin', 'controller', 'helpdesk', 'internal'].includes(role)) return true;
-  return role === 'candidate' && userId === targetCandidateId;
-}
+app.use(authMiddleware);
 
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: SERVICE_NAME, timestamp: new Date().toISOString() });
@@ -48,11 +45,8 @@ app.get('/publication-status', async (_req, res) => {
   });
 });
 
-app.get('/admit-cards/:candidateId', async (req, res) => {
+app.get('/admit-cards/:candidateId', requireCandidateAccess('candidateId'), async (req, res) => {
   const { candidateId } = req.params;
-  if (!checkCandidateAccess(req, candidateId)) {
-    return res.status(403).json({ error: 'Forbidden: cannot access another candidate admit card' });
-  }
 
   const cached = await redis.get(`read:admit:${candidateId}`);
   if (cached) {
@@ -66,11 +60,8 @@ app.get('/admit-cards/:candidateId', async (req, res) => {
   res.json(view);
 });
 
-app.get('/admit-cards/:candidateId/download', async (req, res) => {
+app.get('/admit-cards/:candidateId/download', requireCandidateAccess('candidateId'), async (req, res) => {
   const { candidateId } = req.params;
-  if (!checkCandidateAccess(req, candidateId)) {
-    return res.status(403).json({ error: 'Forbidden' });
-  }
   const view = await prisma.admitCardView.findUnique({
     where: { candidateId },
     select: { status: true, pdfS3Key: true },
@@ -94,10 +85,11 @@ app.get('/qr/:token', async (req, res) => {
   if (!item) {
     return res.status(404).json({ valid: false, reason: 'QR_NOT_FOUND' });
   }
+  // Public endpoint (anyone may check a QR): say whether the card is valid and
+  // what it is for, but not who the candidate is beyond the printed roll number.
   const resp = {
     valid: item.isValid,
     type: item.type,
-    candidateId: item.candidateId,
     invalidReason: item.invalidReason,
     metadata: item.metadata,
   };
@@ -105,11 +97,8 @@ app.get('/qr/:token', async (req, res) => {
   res.json(resp);
 });
 
-app.get('/results/:candidateId', async (req, res) => {
+app.get('/results/:candidateId', requireCandidateAccess('candidateId'), async (req, res) => {
   const { candidateId } = req.params;
-  if (!checkCandidateAccess(req, candidateId)) {
-    return res.status(403).json({ error: 'Forbidden: cannot access another candidate result' });
-  }
 
   const now = await getVirtualNow();
 
@@ -153,7 +142,7 @@ app.get('/results/:candidateId', async (req, res) => {
   res.json(payload);
 });
 
-app.get('/merit', async (_req, res) => {
+app.get('/merit', async (req, res) => {
   const now = await getVirtualNow();
   const meta = await prisma.publicationMeta.findUnique({ where: { id: 1 } });
   const publishAt = meta?.publishAt;
@@ -165,9 +154,7 @@ app.get('/merit', async (_req, res) => {
     orderBy: { rank: 'asc' },
     take: 200,
     select: {
-      candidateId: true,
       rollNumber: true,
-      candidateName: true,
       rank: true,
       normalisedMarks: true,
       wrongCount: true,
@@ -177,6 +164,20 @@ app.get('/merit', async (_req, res) => {
       revisionNumber: true,
     },
   });
+  // The public merit list is by roll number. Staff also get names and ids.
+  if (req.auth && STAFF_ROLES.includes(req.auth.role)) {
+    const named = await prisma.resultView.findMany({
+      where: { revisionNumber: meta.latestRevision },
+      orderBy: { rank: 'asc' },
+      take: 200,
+      select: { rollNumber: true, candidateId: true, candidateName: true },
+    });
+    const byRoll = new Map(named.map((n) => [n.rollNumber, n]));
+    return res.json({
+      revisionNumber: meta.latestRevision,
+      meritList: meritList.map((m) => ({ ...m, ...byRoll.get(m.rollNumber) })),
+    });
+  }
   res.json({ revisionNumber: meta.latestRevision, meritList });
 });
 

@@ -12,7 +12,7 @@ export default async function handler(req: any, res: any) {
     const targetUrl = `${backendUrl.replace(/\/$/, '')}/api/${pathParam}${qs ? `?${qs}` : ''}`;
 
     const forwardHeaders: Record<string, string> = {};
-    for (const h of ['content-type', 'accept', 'x-role', 'x-user-id', 'x-correlation-id']) {
+    for (const h of ['content-type', 'accept', 'authorization', 'x-correlation-id']) {
       if (req.headers[h]) forwardHeaders[h] = String(req.headers[h]);
     }
 

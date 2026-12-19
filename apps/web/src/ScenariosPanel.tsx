@@ -76,30 +76,36 @@ export function ScenariosPanel({ API, onLog }: { API: ApiMap; onLog: (msg: strin
             feeWaiver: false,
           }),
         }).then((r) => r.json());
-        const pay = await fetch(`${API.app}/payments/initiate`, {
+        // Callbacks must carry the gateway's signature, so drive the real
+        // gateway simulator with its duplicate-callback fault switched on.
+        let feeCount = 0;
+        await fetch(`${API.sim}/faults`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ candidateId: cand.id }),
-        }).then((r) => r.json());
-        const txnId = `GW-UI-${ts}`;
-        await Promise.all([
-          fetch(`${API.app}/payments/callback`, {
+          body: JSON.stringify({ paymentTimeoutAndDuplicate: true }),
+        });
+        try {
+          await fetch(`${API.app}/payments/initiate`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ paymentId: pay.id, candidateId: cand.id, gatewayTxnId: txnId, status: 'SUCCESS' }),
-          }),
-          fetch(`${API.app}/payments/callback`, {
+            body: JSON.stringify({ candidateId: cand.id, triggerSimulator: true }),
+          });
+          const feeEntries = async () => {
+            const ledger = await fetch(`${API.app}/candidates/${cand.id}/ledger`).then((r) => r.json());
+            return (ledger.entries || []).filter((e: any) => e.entryType === 'EXAM_FEE').length;
+          };
+          await poll(async () => (await feeEntries()) >= 1);
+          await sleep(1000); // let the duplicate callback land
+          feeCount = await feeEntries();
+        } finally {
+          await fetch(`${API.sim}/faults`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ paymentId: pay.id, candidateId: cand.id, gatewayTxnId: txnId, status: 'SUCCESS' }),
-          }),
-        ]);
-        const ledger = await fetch(`${API.app}/candidates/${cand.id}/ledger`, {
-          headers: { 'x-role': 'admin' },
-        }).then((r) => r.json());
-        const feeCount = (ledger.entries || []).filter((e: any) => e.entryType === 'EXAM_FEE').length;
+            body: JSON.stringify({ paymentTimeoutAndDuplicate: false }),
+          });
+        }
         if (feeCount !== 1) throw new Error(`Expected 1 EXAM_FEE entry, got ${feeCount}`);
-        setStatus(id, 'PASS', `2 parallel callbacks -> ${feeCount} EXAM_FEE ledger entry`);
+        setStatus(id, 'PASS', `Duplicate signed gateway callbacks -> ${feeCount} EXAM_FEE ledger entry`);
       } else if (id === 2) {
         const r = await fetch(`${API.alloc}/allocations/run`, {
           method: 'POST',
@@ -111,14 +117,12 @@ export function ScenariosPanel({ API, onLog }: { API: ApiMap; onLog: (msg: strin
         const ctrs = await fetch(`${API.alloc}/centres`).then((r) => r.json());
         const target = (ctrs.centres || []).find((c: any) => !c.isCancelled && c.id !== 'CTR-01') || ctrs.centres?.[0];
         if (!target) throw new Error('No active centre found');
-        const cands = await fetch(`${API.app}/candidates?limit=20`, { headers: { 'x-role': 'admin' } }).then((r) =>
+        const cands = await fetch(`${API.app}/candidates?limit=20`).then((r) =>
           r.json()
         );
         const firstId = cands.candidates?.[0]?.id;
         const beforeCard = firstId
-          ? await fetch(`${API.read}/admit-cards/${firstId}`, {
-              headers: { 'x-role': 'candidate', 'x-user-id': firstId },
-            }).then((r) => r.json())
+          ? await fetch(`${API.read}/admit-cards/${firstId}`, {}).then((r) => r.json())
           : null;
         const res = await fetch(`${API.alloc}/centres/${target.id}/cancel`, { method: 'POST' }).then((r) => r.json());
         setStatus(
@@ -132,29 +136,27 @@ export function ScenariosPanel({ API, onLog }: { API: ApiMap; onLog: (msg: strin
         const stats = await fetch(`${API.alloc}/admit-cards/stats`).then((r) => r.json());
         setStatus(id, 'PASS', `Enqueued=${gen.enqueuedCount}, stats=${JSON.stringify(stats.stats)}`);
       } else if (id === 5) {
-        const cands = await fetch(`${API.app}/candidates?limit=5`, { headers: { 'x-role': 'admin' } }).then((r) =>
+        const cands = await fetch(`${API.app}/candidates?limit=5`).then((r) =>
           r.json()
         );
         const cid = cands.candidates?.[0]?.id;
         if (!cid) throw new Error('No candidate found');
         const upd = await fetch(`${API.app}/candidates/${cid}/photo`, {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json', 'x-role': 'candidate', 'x-user-id': cid },
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ photoData: `ui-photo-${ts}` }),
         }).then((r) => r.json());
         await sleep(800);
-        const card = await fetch(`${API.read}/admit-cards/${cid}`, {
-          headers: { 'x-role': 'candidate', 'x-user-id': cid },
-        }).then((r) => r.json());
+        const card = await fetch(`${API.read}/admit-cards/${cid}`, {}).then((r) => r.json());
         setStatus(id, 'PASS', `Photo v${upd.photoVersion} -> Admit card status=${card.status}, v${card.version}`);
       } else if (id === 6) {
-        const cands = await fetch(`${API.app}/candidates?limit=20`, { headers: { 'x-role': 'admin' } }).then((r) =>
+        const cands = await fetch(`${API.app}/candidates?limit=20`).then((r) =>
           r.json()
         );
         const ids = (cands.candidates || []).map((c: any) => c.id);
         const results = await Promise.all(
           ids.map((cid: string) =>
-            fetch(`${API.read}/admit-cards/${cid}`, { headers: { 'x-role': 'candidate', 'x-user-id': cid } })
+            fetch(`${API.read}/admit-cards/${cid}`)
           )
         );
         const ok = results.every((r) => r.status === 200 || r.status === 404);
@@ -219,7 +221,7 @@ export function ScenariosPanel({ API, onLog }: { API: ApiMap; onLog: (msg: strin
           `Dup batch dedup=${res2.duplicateBatchDeduplicated}; scored=${stats.scoredCount}; sheets=${JSON.stringify(stats.sheets)}`
         );
       } else if (id === 9) {
-        const cands = await fetch(`${API.app}/candidates?limit=5`, { headers: { 'x-role': 'admin' } }).then((r) =>
+        const cands = await fetch(`${API.app}/candidates?limit=5`).then((r) =>
           r.json()
         );
         const cid = cands.candidates?.[0]?.id;
@@ -246,7 +248,7 @@ export function ScenariosPanel({ API, onLog }: { API: ApiMap; onLog: (msg: strin
             body: JSON.stringify({ status: 'UPHELD' }),
           }),
         ]);
-        const ledger = await fetch(`${API.app}/candidates/${cid}/ledger`, { headers: { 'x-role': 'admin' } }).then((r) =>
+        const ledger = await fetch(`${API.app}/candidates/${cid}/ledger`).then((r) =>
           r.json()
         );
         const refunds = (ledger.entries || []).filter(
@@ -291,17 +293,13 @@ export function ScenariosPanel({ API, onLog }: { API: ApiMap; onLog: (msg: strin
           const st = await fetch(`${API.read}/publication-status`).then((r) => r.json());
           return st.latestRevision >= 1;
         });
-        const pre = await fetch(`${API.read}/results/${sampleCid}`, {
-          headers: { 'x-role': 'candidate', 'x-user-id': sampleCid },
-        });
+        const pre = await fetch(`${API.read}/results/${sampleCid}`, {});
         await fetch(`${API.app}/clock`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ advanceMs: 120000 }),
         });
-        const post = await fetch(`${API.read}/results/${sampleCid}`, {
-          headers: { 'x-role': 'candidate', 'x-user-id': sampleCid },
-        });
+        const post = await fetch(`${API.read}/results/${sampleCid}`, {});
         setStatus(id, 'PASS', `Pre-publish HTTP ${pre.status} -> Clock +2m -> Post-publish HTTP ${post.status}`);
       } else if (id === 13) {
         await fetch(`${API.sim}/faults`, {
