@@ -6,11 +6,13 @@
  * holds however many copies run. The API (index.ts) decides what is due and
  * enqueues it; these only send and record the outcome.
  */
-import { config, createLogger, getPrisma, createManagedWorker, internalAuthHeaders, QUEUES } from '@parikshahub/shared';
+import { config, createLogger, getPrisma, createQueue, enqueueJob, createManagedWorker, internalAuthHeaders, QUEUES } from '@parikshahub/shared';
 
 const SERVICE_NAME = 'notification-worker';
 const logger = createLogger(SERVICE_NAME);
 const prisma = getPrisma();
+const smsQueue = createQueue(QUEUES.SMS_DISPATCH);
+const whatsappQueue = createQueue(QUEUES.WHATSAPP_DISPATCH);
 
 createManagedWorker<{
   notificationId: string;
@@ -133,4 +135,37 @@ createManagedWorker<{
   { concurrency: 5 }
 );
 
-logger.info('Notification workers started (sms, whatsapp, department webhooks)');
+// Reconciliation sweeper: if Redis blipped right after a DB commit left a
+// notification in QUEUED, re-enqueue it with the same idempotent jobId.
+setInterval(async () => {
+  try {
+    const cutoff = new Date(Date.now() - 15_000);
+    const stuck = await prisma.notification.findMany({
+      where: { status: 'QUEUED', updatedAt: { lt: cutoff } },
+      take: 100,
+    });
+    for (const row of stuck) {
+      const queue = row.channel === 'WHATSAPP' ? whatsappQueue : smsQueue;
+      const jobName = row.channel === 'WHATSAPP' ? 'send-whatsapp' : 'send-sms';
+      const prefix = row.channel === 'WHATSAPP' ? 'wa' : 'sms';
+      await enqueueJob(
+        queue,
+        jobName,
+        {
+          notificationId: row.id,
+          candidateId: row.candidateId,
+          eventKey: row.eventKey,
+          payload: row.payload as Record<string, unknown>,
+        },
+        { jobId: `${prefix}-${row.candidateId}-${row.eventKey}` }
+      );
+    }
+    if (stuck.length > 0) {
+      logger.info('Re-enqueued stuck QUEUED notifications', { count: stuck.length });
+    }
+  } catch (err) {
+    logger.warn('Notification sweeper error', { error: err instanceof Error ? err.message : String(err) });
+  }
+}, 30_000).unref();
+
+logger.info('Notification workers started (sms, whatsapp, department webhooks, sweeper)');

@@ -37,11 +37,30 @@ export function startOutboxRelay(schema: OutboxSchema, serviceName: string, inte
   let stopped = false;
   let timer: NodeJS.Timeout | null = null;
   let busy = false;
+  let tickCount = 0;
+  const retentionMs = Number(process.env.OUTBOX_RETENTION_DAYS || 7) * 24 * 60 * 60 * 1000;
+
+  async function prunePublished() {
+    const cutoff = new Date(Date.now() - retentionMs);
+    if (schema === 'app_svc') {
+      await prisma.appOutboxEvent.deleteMany({ where: { publishedAt: { lt: cutoff } } });
+    } else if (schema === 'alloc_svc') {
+      await prisma.allocOutboxEvent.deleteMany({ where: { publishedAt: { lt: cutoff } } });
+    } else if (schema === 'scoring_svc') {
+      await prisma.scoringOutboxEvent.deleteMany({ where: { publishedAt: { lt: cutoff } } });
+    } else {
+      await prisma.notifOutboxEvent.deleteMany({ where: { publishedAt: { lt: cutoff } } });
+    }
+  }
 
   async function tick() {
     if (stopped || busy) return;
     busy = true;
     try {
+      tickCount += 1;
+      if (tickCount % 1000 === 0) {
+        await prunePublished();
+      }
       await prisma.$transaction(async (tx) => {
         const rows = await tx.$queryRawUnsafe<Array<{ id: string; payload: EventEnvelope }>>(
           `SELECT id, payload FROM ${schema}.outbox_events

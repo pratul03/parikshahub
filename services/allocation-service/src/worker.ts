@@ -1,3 +1,4 @@
+import PDFDocument from 'pdfkit';
 import {
   createLogger,
   createManagedWorker,
@@ -11,6 +12,56 @@ import {
 const SERVICE_NAME = 'admit-card-worker';
 const logger = createLogger(SERVICE_NAME);
 const prisma = getPrisma();
+
+function renderAdmitCardPdf(data: {
+  name: string;
+  rollNumber: string;
+  centreId: string;
+  shiftId: string;
+  seatNumber: number;
+  photoKey: string;
+  photoVersion: number;
+  qrToken: string;
+  version: number;
+}): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({ size: 'A4', margin: 48 });
+    const chunks: Buffer[] = [];
+    doc.on('data', (chunk: Buffer) => chunks.push(chunk));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+
+    doc.rect(48, 48, 499, 64).fill('#0f172a');
+    doc.fillColor('#ffffff').fontSize(20).text('ParikshaHub — Official Admit Card', 64, 64);
+    doc.fontSize(10).fillColor('#cbd5e1').text('Saptagiri State Recruitment Board', 64, 90);
+
+    doc.fillColor('#0f172a').fontSize(12);
+    let y = 140;
+    const row = (label: string, value: string) => {
+      doc.font('Helvetica-Bold').text(label, 64, y, { continued: true }).font('Helvetica').text(`  ${value}`);
+      y += 24;
+    };
+
+    row('Candidate Name:', data.name);
+    row('Roll Number:', data.rollNumber);
+    row('Exam Centre:', data.centreId);
+    row('Shift:', data.shiftId);
+    row('Seat Number:', String(data.seatNumber));
+    row('Photo Reference:', `${data.photoKey} (v${data.photoVersion})`);
+    row('Admit Card Version:', `v${data.version}`);
+    row('QR Verification Token:', data.qrToken);
+
+    doc.moveTo(64, y + 12).lineTo(530, y + 12).stroke('#cbd5e1');
+    doc.fontSize(9).fillColor('#475569').text(
+      'Verify this admit card QR token via GET /api/read/qr/<token>. Replaced or withdrawn cards immediately show INVALID.',
+      64,
+      y + 24,
+      { width: 460 }
+    );
+
+    doc.end();
+  });
+}
 
 async function start() {
   await ensureBucket().catch((e) => logger.warn('Bucket init deferred', { error: String(e) }));
@@ -34,22 +85,22 @@ async function start() {
         }
 
         const pdfKey = `admit-cards/${candidateId}-v${version}.pdf`;
-        const pdfContent = [
-          `%PDF-1.4 ParikshaHub Admit Card`,
-          `Candidate: ${cand.name} (${cand.rollNumber})`,
-          `Centre: ${card.centreId} | Shift: ${card.shiftId} | Seat: ${card.seatNumber}`,
-          `Photo: ${cand.photoKey} (v${card.photoVersion})`,
-          `QR Token: ${card.qrToken}`,
-          `Version: ${version}`,
-        ].join('\n');
+        const pdfBuffer = await renderAdmitCardPdf({
+          name: cand.name,
+          rollNumber: cand.rollNumber,
+          centreId: card.centreId,
+          shiftId: card.shiftId,
+          seatNumber: card.seatNumber,
+          photoKey: cand.photoKey,
+          photoVersion: card.photoVersion,
+          qrToken: card.qrToken,
+          version,
+        });
 
-        await putObject(pdfKey, pdfContent, 'application/pdf');
+        await putObject(pdfKey, pdfBuffer, 'application/pdf');
 
-        // Invariant 8: a photo update or centre cancellation may have
-        // invalidated this card since we read it. Only a card that is still
-        // PENDING may become VALID; the row lock taken by this UPDATE orders
-        // us against the invalidating transaction. If we lost, the PDF in S3
-        // is an orphan and no AdmitCardGenerated event is announced.
+        // Invariant 8: only a card that is still PENDING may become VALID; the
+        // row lock taken by this UPDATE orders us against invalidation.
         const claimed = await tx.admitCard.updateMany({
           where: { id: card.id, status: { in: ['PENDING', 'GENERATING'] } },
           data: { status: 'VALID', pdfS3Key: pdfKey, updatedAt: new Date() },

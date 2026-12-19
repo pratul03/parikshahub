@@ -6,6 +6,7 @@ import { createLogger } from './logger.js';
 export const EVENTS_STREAM = 'parikshahub:events';
 export const EVENTS_DLQ_STREAM = 'parikshahub:events:dlq';
 export const TRACE_LIST_PREFIX = 'parikshahub:trace:';
+export const EVENTS_STREAM_MAXLEN = Number(process.env.EVENTS_STREAM_MAXLEN || 100_000);
 
 export interface EventEnvelope<T = Record<string, unknown>> {
   eventId: string;
@@ -97,6 +98,9 @@ export async function publishEventToStream(envelope: EventEnvelope): Promise<str
   const redis = getRedis();
   const id = await redis.xadd(
     EVENTS_STREAM,
+    'MAXLEN',
+    '~',
+    String(EVENTS_STREAM_MAXLEN),
     '*',
     'eventId',
     envelope.eventId,

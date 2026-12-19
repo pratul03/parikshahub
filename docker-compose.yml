@@ -71,7 +71,7 @@ services:
     command: ["node", "services/application-service/dist/index.js"]
     environment:
       <<: *secrets
-      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      DATABASE_URL: postgres://app_svc_user:app_svc_user_pass@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
       S3_ENDPOINT: http://simulators:4006/s3
       SIMULATORS_URL: http://simulators:4006
@@ -88,7 +88,7 @@ services:
     command: ["node", "services/allocation-service/dist/index.js"]
     environment:
       <<: *secrets
-      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      DATABASE_URL: postgres://alloc_svc_user:alloc_svc_user_pass@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
       S3_ENDPOINT: http://simulators:4006/s3
     ports:
@@ -102,7 +102,7 @@ services:
     command: ["node", "services/allocation-service/dist/worker.js"]
     environment:
       <<: *secrets
-      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      DATABASE_URL: postgres://alloc_svc_user:alloc_svc_user_pass@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
       S3_ENDPOINT: http://simulators:4006/s3
     depends_on:
@@ -114,7 +114,7 @@ services:
     command: ["node", "services/scoring-service/dist/index.js"]
     environment:
       <<: *secrets
-      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      DATABASE_URL: postgres://scoring_svc_user:scoring_svc_user_pass@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
       S3_ENDPOINT: http://simulators:4006/s3
     ports:
@@ -128,7 +128,7 @@ services:
     command: ["node", "services/scoring-service/dist/worker.js"]
     environment:
       <<: *secrets
-      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      DATABASE_URL: postgres://scoring_svc_user:scoring_svc_user_pass@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
       S3_ENDPOINT: http://simulators:4006/s3
     depends_on:
@@ -140,7 +140,7 @@ services:
     command: ["node", "services/notification-service/dist/index.js"]
     environment:
       <<: *secrets
-      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      DATABASE_URL: postgres://notif_svc_user:notif_svc_user_pass@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
       SIMULATORS_URL: http://simulators:4006
     ports:
@@ -156,7 +156,7 @@ services:
     command: ["node", "services/notification-service/dist/worker.js"]
     environment:
       <<: *secrets
-      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      DATABASE_URL: postgres://notif_svc_user:notif_svc_user_pass@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
       SIMULATORS_URL: http://simulators:4006
     depends_on:
@@ -168,7 +168,7 @@ services:
     command: ["node", "services/read-model-service/dist/index.js"]
     environment:
       <<: *secrets
-      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      DATABASE_URL: postgres://read_svc_user:read_svc_user_pass@postgres:5432/parikshahub
       REDIS_URL: redis://redis:6379
       S3_ENDPOINT: http://simulators:4006/s3
     ports:
