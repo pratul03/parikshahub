@@ -97,8 +97,15 @@ export async function seedDemoData() {
     }),
   }).catch(() => undefined);
 
-  // 3. Seed provisional answer keys for all 3 shifts (10 sample questions each)
+  // 3. Seed provisional answer keys for all 3 shifts (10 sample questions each).
+  // Only for shifts with no key yet: a redeploy must not reactivate the
+  // provisional key over a revised one.
+  const existingKeys = await fetch(`${config.services.scoring}/answer-keys`, { headers: SEED_AUTH })
+    .then((r) => r.json() as Promise<{ keys?: Array<{ shiftId: string }> }>)
+    .catch(() => ({ keys: [] as Array<{ shiftId: string }> }));
+  const keyed = new Set((existingKeys.keys || []).map((k) => k.shiftId));
   for (const s of shifts) {
+    if (keyed.has(s.id)) continue;
     const answers: Record<string, string[]> = {};
     for (let q = 1; q <= 10; q++) {
       answers[String(q)] = [['A', 'B', 'C', 'D'][(q + shifts.indexOf(s)) % 4]];

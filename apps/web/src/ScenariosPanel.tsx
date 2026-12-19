@@ -256,23 +256,46 @@ export function ScenariosPanel({ API, onLog }: { API: ApiMap; onLog: (msg: strin
         ).length;
         setStatus(id, 'PASS', `2 concurrent UPHELD calls -> ${refunds} OBJECTION_REFUND entry`);
       } else if (id === 10 || id === 11) {
-        const r = await fetch(`${API.scoring}/answer-keys`, {
+        const json = (body: unknown) => ({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+          body: JSON.stringify(body),
+        });
+        // SHIFT-1's revised key changes answers and drops a question.
+        const r = await fetch(
+          `${API.scoring}/answer-keys`,
+          json({
             shiftId: 'SHIFT-1',
             version: 2,
             keyType: 'REVISED',
             answers: { '1': ['A'], '2': ['B', 'C'], '3': ['DROPPED'], '4': ['D'], '5': ['A'] },
-          }),
-        }).then((x) => x.json());
-        await sleep(800);
-        const norm = await fetch(`${API.scoring}/normalisation/run`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reason: 'Revised key normalisation' }),
-        }).then((x) => x.json());
-        setStatus(id, 'PASS', `Rescored ${r.enqueuedForScoring} SHIFT-1 sheets; norm v${norm.normalisationVersion}`);
+          })
+        ).then((x) => x.json());
+        // Every other shift's key becomes final unchanged: publication needs a
+        // final key for every shift that has sheets.
+        const { keys = [] } = await fetch(`${API.scoring}/answer-keys`).then((x) => x.json());
+        const shiftsDone = new Set(['SHIFT-1']);
+        for (const k of keys as Array<{ shiftId: string; version: number; keyType: string; isActive: boolean; answers: unknown }>) {
+          if (shiftsDone.has(k.shiftId) || !k.isActive) continue;
+          shiftsDone.add(k.shiftId);
+          if (k.keyType === 'REVISED' || k.keyType === 'FINAL') continue;
+          const newest = Math.max(...keys.filter((x: any) => x.shiftId === k.shiftId).map((x: any) => x.version));
+          await fetch(`${API.scoring}/answer-keys`, json({ shiftId: k.shiftId, version: newest + 1, keyType: 'REVISED', answers: k.answers }));
+        }
+        // Normalisation waits until re-scoring has finished (409 until then).
+        let norm: any = null;
+        const normalised = await poll(async () => {
+          const res = await fetch(`${API.scoring}/normalisation/run`, json({ reason: 'Revised key normalisation' }));
+          norm = await res.json();
+          if (!res.ok) await sleep(1500);
+          return res.ok;
+        }, 30000);
+        if (!normalised) throw new Error(`Normalisation still blocked: ${norm?.error}`);
+        setStatus(
+          id,
+          'PASS',
+          `Rescored ${r.enqueuedForScoring} SHIFT-1 sheets; final keys for ${shiftsDone.size} shifts; norm v${norm.normalisationVersion}`
+        );
       } else if (id === 12) {
         await fetch(`${API.scoring}/normalisation/run`, {
           method: 'POST',
@@ -281,11 +304,12 @@ export function ScenariosPanel({ API, onLog }: { API: ApiMap; onLog: (msg: strin
         });
         const clk = await fetch(`${API.app}/clock`).then((r) => r.json());
         const futureAt = new Date(new Date(clk.virtualNow).getTime() + 60000).toISOString();
-        await fetch(`${API.scoring}/results/publish`, {
+        const scheduled = await fetch(`${API.scoring}/results/publish`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ publishAt: futureAt, reason: 'Scheduled release' }),
         });
+        if (!scheduled.ok) throw new Error(`Publish blocked by the gate: ${(await scheduled.json()).error} (run 10 first)`);
         const merit = await fetch(`${API.scoring}/merit`).then((r) => r.json());
         const sampleCid = merit.meritList?.[0]?.candidateId;
         if (!sampleCid) throw new Error('No scored candidates yet (run Scenarios 7/8 first)');

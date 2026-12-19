@@ -262,6 +262,12 @@ app.post('/review-queue/:id/resolve', requireRole('admin', 'controller', 'intern
 });
 
 // ==================== ANSWER KEYS & RE-SCORING (Scenario 10) ====================
+/** Every key version per shift, newest first, with the active one marked. */
+app.get('/answer-keys', requireRole(...STAFF_ROLES), async (_req, res) => {
+  const keys = await prisma.answerKey.findMany({ orderBy: [{ shiftId: 'asc' }, { version: 'desc' }] });
+  res.json({ keys });
+});
+
 app.post('/answer-keys', requireRole('admin', 'controller', 'internal'), async (req, res) => {
   const { shiftId, version, keyType, answers } = req.body as {
     shiftId: string;
