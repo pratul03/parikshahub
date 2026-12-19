@@ -117,26 +117,32 @@ async function allocateCandidateDeterministic(
 ): Promise<{ centreId: string; shiftId: string; seatNumber: number; isGroundFloor: boolean } | null> {
   const prefs = [candidate.prefDistrict1, candidate.prefDistrict2, candidate.prefDistrict3];
 
+  // Within a district, take the centre-shift that is least full relative to
+  // its size, so candidates spread across all shifts and centres instead of
+  // filling shift 1 first (each shift has its own paper, which is why marks
+  // are normalised). Ties go to the earlier slot in (centre, shift) order, so
+  // the same input always gives the same seats.
+  const leastFull = (candidates: OccupancySlot[]) => {
+    let best: OccupancySlot | null = null;
+    for (const slot of candidates) {
+      if (!best || slot.allocatedTotal * best.totalCapacity < best.allocatedTotal * slot.totalCapacity) best = slot;
+    }
+    return best;
+  };
+
   const findSlot = (districtFilter: string | null) => {
-    for (const slot of slots) {
-      if (districtFilter && slot.district !== districtFilter) continue;
-      if (slot.allocatedTotal >= slot.totalCapacity) continue;
-      if (candidate.needsGroundFloor) {
-        if (slot.allocatedGroundFloor >= slot.groundFloorCapacity) continue;
-        return slot;
-      } else {
-        const nonGfRemaining =
-          slot.totalCapacity - slot.groundFloorCapacity - (slot.allocatedTotal - slot.allocatedGroundFloor);
-        if (nonGfRemaining > 0) return slot;
-      }
-    }
-    if (!candidate.needsGroundFloor) {
-      for (const slot of slots) {
-        if (districtFilter && slot.district !== districtFilter) continue;
-        if (slot.allocatedTotal < slot.totalCapacity) return slot;
-      }
-    }
-    return null;
+    const inDistrict = slots.filter(
+      (s) => (!districtFilter || s.district === districtFilter) && s.allocatedTotal < s.totalCapacity
+    );
+    const suitable = inDistrict.filter((slot) =>
+      candidate.needsGroundFloor
+        ? slot.allocatedGroundFloor < slot.groundFloorCapacity
+        : // Leave ground-floor seats for candidates who need them while other seats remain.
+          slot.totalCapacity - slot.groundFloorCapacity - (slot.allocatedTotal - slot.allocatedGroundFloor) > 0
+    );
+    const chosen = leastFull(suitable);
+    if (chosen) return chosen;
+    return candidate.needsGroundFloor ? null : leastFull(inDistrict);
   };
 
   let chosen: OccupancySlot | null = null;
@@ -198,6 +204,17 @@ app.post('/allocations/run', requireRole(...OPS_ROLES), async (req, res) => {
   try {
     const summary = await prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(400201)`;
+
+      // A reset re-places everyone. Remember where each candidate sat, so any
+      // admit card for a seat that changes is invalidated (Invariant 8).
+      const previousSeats = reset
+        ? new Map(
+            (await tx.allocation.findMany({ where: { status: 'ACTIVE' } })).map((a) => [
+              a.candidateId,
+              `${a.centreId}|${a.shiftId}|${a.seatNumber}`,
+            ])
+          )
+        : new Map<string, string>();
 
       if (reset) {
         await tx.allocation.deleteMany();
@@ -266,7 +283,36 @@ app.post('/allocations/run', requireRole(...OPS_ROLES), async (req, res) => {
         );
       }
 
-      return { allocatedCount, unallocatedCount };
+      let cardsInvalidated = 0;
+      if (reset && previousSeats.size > 0) {
+        const now = new Map(
+          (await tx.allocation.findMany({ where: { status: 'ACTIVE' } })).map((a) => [
+            a.candidateId,
+            `${a.centreId}|${a.shiftId}|${a.seatNumber}`,
+          ])
+        );
+        const moved = [...previousSeats.keys()].filter((id) => now.get(id) !== previousSeats.get(id));
+        const staleCards = await tx.admitCard.findMany({
+          where: { candidateId: { in: moved }, status: { not: 'INVALIDATED' } },
+        });
+        if (staleCards.length > 0) {
+          await tx.admitCard.updateMany({
+            where: { id: { in: staleCards.map((c) => c.id) } },
+            data: { status: 'INVALIDATED', invalidationReason: 'REALLOCATED', updatedAt: new Date() },
+          });
+          for (const card of staleCards) {
+            await insertOutboxEvent(tx, 'alloc_svc', SERVICE_NAME, 'AdmitCardInvalidated', {
+              candidateId: card.candidateId,
+              qrToken: card.qrToken,
+              version: card.version,
+              reason: 'REALLOCATED',
+            });
+          }
+        }
+        cardsInvalidated = staleCards.length;
+      }
+
+      return { allocatedCount, unallocatedCount, cardsInvalidated };
     }, BULK_TX);
 
     res.json({ ok: true, runId, ...summary });

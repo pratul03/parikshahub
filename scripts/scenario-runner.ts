@@ -168,10 +168,8 @@ async function runScenarios() {
     { id: 'S1', name: 'Shift 1', examDate: '2026-12-26', startTime: '09:00' },
     { id: 'S2', name: 'Shift 2', examDate: '2026-12-26', startTime: '14:00' },
   ];
-  // Small centres on purpose: 4 x 8 seats per shift cannot hold all 40
-  // candidates in one shift, so both shifts are used (normalisation and the
-  // Scenario 14 correction need two shifts), and after CTR-01 cancels the
-  // remaining 48 seats are tight enough to exercise capacity limits.
+  // Small centres on purpose: after CTR-01 cancels, the remaining 48 seats
+  // for 40 candidates are tight enough to exercise capacity limits.
   const centres = [
     { id: 'CTR-01', district: 'D1', name: 'Centre 1', totalSeats: 8, groundFloorSeats: 3 },
     { id: 'CTR-02', district: 'D2', name: 'Centre 2', totalSeats: 8, groundFloorSeats: 3 },
@@ -265,7 +263,13 @@ async function runScenarios() {
       orderBy: { candidateId: 'asc' },
     });
     assert.deepEqual(run1, run2);
-    console.log('PASS Scenario 2: Deterministic allocation identical on re-run');
+    assert.equal(run1.length, 40, 'Every candidate gets a seat');
+    const perShift = new Set(run1.map((a) => a.shiftId));
+    assert.equal(perShift.size, shifts.length, 'Candidates are spread across every shift');
+    const gfNeeded = await prisma.eligibleCandidate.findMany({ where: { needsGroundFloor: true } });
+    const gfSeats = await prisma.allocation.findMany({ where: { candidateId: { in: gfNeeded.map((c) => c.candidateId) } } });
+    assert.ok(gfSeats.every((a) => a.isGroundFloor), 'Every candidate who needs a ground-floor seat has one');
+    console.log('PASS Scenario 2: Deterministic, every shift used, every accessibility need met, identical on re-run');
   }
 
   if (TARGET === 'all' || TARGET === '4' || TARGET === '6') {

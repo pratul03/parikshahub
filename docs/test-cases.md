@@ -25,7 +25,7 @@ Result: **10/10 pass.**
 | U1 | Scoring formula | +1 correct, −0.25 wrong, 0 blank, +1 for a dropped question, any of several correct answers accepted | — |
 | U2 | HMAC signature verification | A department webhook signature fails if the body is changed | — |
 | U3 | Event upcasting v1 → v2 | An old-shape event is read correctly by new code (scenario 17) | — |
-| U4 | Property test, 100 random sequences | Invariants 2 and 3 over random centres, candidates, accessibility needs and cancellations | Runs a copy of the allocation rules inside the test, not the real allocation service. Invariant 4 is not property-tested. |
+| U4 | Property test, 100 random sequences | Invariants 2 and 3 over random centres, candidates, accessibility needs and cancellations, using the same least-full rule as the service | Runs a copy of the allocation rules inside the test, not the real allocation service. Invariant 4 is not property-tested. |
 | U5 | Token round-trip | A signed token keeps its subject and role | — |
 | U6 | Tampered, truncated, expired tokens | A role swapped to admin, a changed signature, a missing signature and an expired token are all rejected | — |
 | U7 | Fake `x-role` headers | `x-role: admin` grants nothing; a guarded route returns 401 | — |
@@ -42,7 +42,7 @@ Result: **all pass locally, with seeds 42 and 7.**
 | ID | Scenario | What the runner does | Asserts | Remaining gap |
 |---|---|---|---|---|
 | S1 | Payment, duplicate callbacks | Starts a payment, sends two signed success callbacks at once, then one unsigned callback | Exactly 1 exam-fee ledger entry; unsigned callback gets 401 | The "one hour late" callback and a disagreement between callback and status query are not simulated |
-| S2 | Deterministic allocation | Runs allocation twice from scratch | Both runs give identical candidate, centre, shift and seat | 40 candidates, not 9 lakh |
+| S2 | Deterministic allocation | Runs allocation twice from scratch | Both runs give identical candidate, centre, shift and seat; every candidate is seated; every shift is used; everyone who needs a ground-floor seat has one | 40 candidates, not 9 lakh |
 | S3 | Centre cancellation | Cancels CTR-01 | Candidates at other centres keep their seat; every displaced candidate holds a new seat away from CTR-01 and exactly one valid card there; each is notified exactly once; nobody else is notified; the old QR shows invalid | — |
 | S4 | Admit cards, worker killed | Starts bulk generation, starts and SIGKILLs an extra worker | Every candidate has a valid card (no gaps) and no one has two (no duplicates) | 40 cards, not 9 lakh |
 | S5 | Photo update jumps the queue | Updates one candidate's photo | A new card version is VALID; the old card is INVALIDATED and its QR shows invalid | Does not prove it ran ahead of a bulk run in progress |

@@ -78,16 +78,23 @@ test('Property-based test: Invariants 2 & 3 hold under 100 random sequences of a
     // Deterministic sort
     candidates.sort((a, b) => a.appliedAt - b.appliedAt || a.id.localeCompare(b.id));
 
+    // Same rule as the allocation service: least-full open slot first,
+    // earlier slot on a tie; ground-floor seats kept for those who need them.
     const allocateOne = (c: (typeof candidates)[0]) => {
-      for (const ctr of centres) {
-        if (ctr.cancelled) continue;
-        if (ctr.allocTotal >= ctr.total) continue;
-        if (c.needsGf && ctr.allocGf >= ctr.gf) continue;
-        ctr.allocTotal += 1;
-        if (c.needsGf) ctr.allocGf += 1;
-        c.seat = { centreId: ctr.id, seatNo: ctr.allocTotal, isGf: c.needsGf };
-        return;
-      }
+      const open = centres.filter((ctr) => !ctr.cancelled && ctr.allocTotal < ctr.total);
+      const suitable = open.filter((ctr) =>
+        c.needsGf ? ctr.allocGf < ctr.gf : ctr.total - ctr.gf - (ctr.allocTotal - ctr.allocGf) > 0
+      );
+      const leastFull = (list: typeof centres) =>
+        list.reduce<(typeof centres)[0] | null>(
+          (best, ctr) => (!best || ctr.allocTotal * best.total < best.allocTotal * ctr.total ? ctr : best),
+          null
+        );
+      const ctr = leastFull(suitable) ?? (c.needsGf ? null : leastFull(open));
+      if (!ctr) return;
+      ctr.allocTotal += 1;
+      if (c.needsGf) ctr.allocGf += 1;
+      c.seat = { centreId: ctr.id, seatNo: ctr.allocTotal, isGf: c.needsGf };
     };
 
     for (const c of candidates) allocateOne(c);
