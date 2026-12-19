@@ -173,6 +173,12 @@ paths:
       responses:
         '200':
           description: QR validity status
+  /publication-status:
+    get:
+      summary: Check whether results are currently published according to the Virtual Clock
+      responses:
+        '200':
+          description: Publication status and virtualNow timestamp
   /results/{candidateId}:
     get:
       summary: Gated result lookup (403 before publishAt)

@@ -45,7 +45,7 @@ flowchart LR
   ScoringSvc -->|BullMQ| ScanW[scoring-worker]
   NotifSvc -->|BullMQ 100/s| SmsW[SMS / WhatsApp / Dept Workers]
 
-  AdmitW --> S3[(MinIO / Local S3)]
+  AdmitW --> S3[(S3-Compatible Store)]
   ScanW --> S3
   ReadSvc --> RedisCache[(Redis Cache)]
   ReadSvc --> PG[(PostgreSQL: 5 isolated schemas)]
@@ -95,4 +95,4 @@ flowchart LR
 - **Single-node Redis/Postgres**: Local tests run against a single Postgres and Redis instance; full 9-lakh scale requires connection pooling (PgBouncer) and read replicas as detailed in `docs/operations.md`.
 
 ## 8. AI Usage & Verification
-AI coding assistance was used to scaffold service boilerplate, SQL migrations, and documentation. Every invariant, SQL constraint, concurrency lock (`FOR UPDATE`, `pg_advisory_xact_lock`), scoring/normalisation formula, and failure scenario was verified by running `pnpm test`, `pnpm scenario -- --seed=42 --scenario=all`, and `pnpm load-test` against the live local stack.
+AI coding assistance was used to scaffold service boilerplate, Prisma schemas/migrations, and documentation. Every invariant, SQL constraint, concurrency lock (`pg_advisory_xact_lock`), scoring/normalisation formula, and failure scenario was verified by running `pnpm test`, `pnpm scenario -- --seed=42 --scenario=all`, `pnpm load-test`, and live browser E2E checks across all 18 scenarios.
