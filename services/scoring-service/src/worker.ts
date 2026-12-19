@@ -45,6 +45,16 @@ async function start() {
           return { status: 'CORRUPT' as const };
         }
 
+        // Invariant 4: only the shift the candidate is allocated to is scored.
+        const allocated = await tx.candidateShift.findUnique({ where: { candidateId } });
+        if (allocated && allocated.shiftId !== shiftId) {
+          await tx.answerSheet.update({
+            where: { id: sheetId },
+            data: { status: 'WRONG_SHIFT', flagReason: 'NOT_ALLOCATED_TO_SHIFT', updatedAt: new Date() },
+          });
+          return { status: 'WRONG_SHIFT' as const };
+        }
+
         const att = await tx.attendance.findUnique({
           where: { candidateId_shiftId: { candidateId, shiftId } },
         });
@@ -114,7 +124,7 @@ async function start() {
       return prisma.$transaction(async (tx) => {
         const sheet = await tx.answerSheet.findUnique({ where: { id: sheetId } });
         if (!sheet) return { skipped: true };
-        if (sheet.status === 'FLAGGED_ABSENT' || sheet.status === 'CORRUPT' || sheet.status === 'NEEDS_REVIEW') {
+        if (['FLAGGED_ABSENT', 'CORRUPT', 'NEEDS_REVIEW', 'WRONG_SHIFT'].includes(sheet.status)) {
           return { skipped: true, reason: sheet.status };
         }
 

@@ -718,8 +718,40 @@ async function handleDomainEvent(envelope: EventEnvelope) {
         data: [{ candidateId: p.candidateId, rollNumber: p.rollNumber, name: p.name, dob: new Date(p.dob) }],
         skipDuplicates: true,
       });
+    } else if (envelope.eventType === 'CandidateAllocated' || envelope.eventType === 'CentreCancelledReallocated') {
+      const p = envelope.payload as { candidateId: string; shiftId?: string; newShiftId?: string };
+      const shiftId = p.newShiftId ?? p.shiftId;
+      if (!shiftId) return;
+      await tx.candidateShift.upsert({
+        where: { candidateId: p.candidateId },
+        update: { shiftId, updatedAt: new Date() },
+        create: { candidateId: p.candidateId, shiftId },
+      });
+      await flagWrongShiftSheets(tx, p.candidateId, shiftId);
     }
   });
+}
+
+/**
+ * Invariant 4: a candidate sits one shift, so only a sheet for that shift is
+ * scored. A sheet for any other shift (a mis-keyed upload, or a seat that was
+ * moved after scanning) is kept but flagged WRONG_SHIFT, its score removed so
+ * it cannot reach normalisation or the merit list, and any review withdrawn.
+ */
+async function flagWrongShiftSheets(tx: Prisma.TransactionClient, candidateId: string, shiftId: string) {
+  const wrong = await tx.answerSheet.findMany({
+    where: { candidateId, shiftId: { not: shiftId }, status: { notIn: ['CORRUPT', 'FLAGGED_ABSENT', 'WRONG_SHIFT'] } },
+    select: { id: true },
+  });
+  if (wrong.length === 0) return;
+  const ids = wrong.map((w) => w.id);
+  await tx.answerSheet.updateMany({
+    where: { id: { in: ids } },
+    data: { status: 'WRONG_SHIFT', flagReason: 'NOT_ALLOCATED_TO_SHIFT', updatedAt: new Date() },
+  });
+  await tx.score.deleteMany({ where: { sheetId: { in: ids } } });
+  await tx.reviewQueue.updateMany({ where: { sheetId: { in: ids }, status: 'OPEN' }, data: { status: 'WITHDRAWN' } });
+  logger.warn('Sheets for a shift the candidate is not allocated to were flagged', { candidateId, sheets: ids });
 }
 
 const STUCK_SHEET_MS = 2 * 60_000;
@@ -776,7 +808,7 @@ async function start() {
     groupName: 'scoring-svc-group',
     consumerName: `scoring-${process.pid}`,
     serviceName: SERVICE_NAME,
-    shouldHandle: (t) => t === 'CandidateRegistered',
+    shouldHandle: (t) => ['CandidateRegistered', 'CandidateAllocated', 'CentreCancelledReallocated'].includes(t),
     handler: handleDomainEvent,
   });
 

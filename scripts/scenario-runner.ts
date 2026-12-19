@@ -64,7 +64,7 @@ async function resetDbForCleanRun() {
     TRUNCATE
       app_svc.ledger_entries, app_svc.payments, app_svc.objections, app_svc.candidates, app_svc.outbox_events, app_svc.processed_events,
       alloc_svc.admit_cards, alloc_svc.allocations, alloc_svc.centre_shift_occupancy, alloc_svc.centres, alloc_svc.shifts, alloc_svc.eligible_candidates, alloc_svc.outbox_events, alloc_svc.processed_events,
-      scoring_svc.merit_list, scoring_svc.merit_history, scoring_svc.publication_state, scoring_svc.scores, scoring_svc.normalisation_runs, scoring_svc.answer_keys, scoring_svc.review_queue, scoring_svc.answer_sheets, scoring_svc.attendance, scoring_svc.scan_batches, scoring_svc.candidate_info, scoring_svc.outbox_events, scoring_svc.processed_events,
+      scoring_svc.merit_list, scoring_svc.merit_history, scoring_svc.publication_state, scoring_svc.scores, scoring_svc.normalisation_runs, scoring_svc.answer_keys, scoring_svc.review_queue, scoring_svc.answer_sheets, scoring_svc.attendance, scoring_svc.scan_batches, scoring_svc.candidate_info, scoring_svc.candidate_shifts, scoring_svc.outbox_events, scoring_svc.processed_events,
       notif_svc.department_deliveries, notif_svc.departments, notif_svc.notifications, notif_svc.candidate_contacts, notif_svc.outbox_events, notif_svc.processed_events,
       read_svc.result_views, read_svc.publication_meta, read_svc.qr_registry, read_svc.admit_card_views, read_svc.processed_events
     CASCADE;
@@ -112,9 +112,12 @@ async function checkAllInvariants() {
   for (const sc of scores) scoresPerSheet.set(sc.sheetId, (scoresPerSheet.get(sc.sheetId) || 0) + 1);
   assert.ok([...scoresPerSheet.values()].every((n) => n === 1), 'Invariant 4 violated: a sheet was scored twice');
   assert.ok(
-    scores.every((sc) => !['CORRUPT', 'FLAGGED_ABSENT'].includes(sc.sheet.status)),
-    'Invariant 4 violated: a corrupt or absent sheet carries a score'
+    scores.every((sc) => !['CORRUPT', 'FLAGGED_ABSENT', 'WRONG_SHIFT'].includes(sc.sheet.status)),
+    'Invariant 4 violated: a corrupt, absent or wrong-shift sheet carries a score'
   );
+  const scoresPerCandidate = new Map<string, number>();
+  for (const sc of scores) scoresPerCandidate.set(sc.candidateId, (scoresPerCandidate.get(sc.candidateId) || 0) + 1);
+  assert.ok([...scoresPerCandidate.values()].every((n) => n === 1), 'Invariant 4 violated: a candidate is scored in two shifts');
   const scoredWithoutScore = await prisma.answerSheet.count({ where: { status: 'SCORED', scores: { none: {} } } });
   assert.equal(scoredWithoutScore, 0, 'Invariant 4 violated: a sheet marked SCORED has no score');
 
@@ -434,6 +437,26 @@ async function runScenarios() {
       const { alerts } = (await r.json()) as { alerts: Array<{ eventKey: string }> };
       return alerts.filter((a) => a.eventKey === `CORRUPT_SHEET_${corruptSheet.id}`).length === 1;
     }, 10000, 'operations alert raised for the corrupt sheet');
+
+    // Invariant 4: a sheet for a shift the candidate does not sit is flagged, not scored.
+    const misfiled = allocs[3];
+    const otherShift = shifts.find((x) => x.id !== misfiled.shiftId)!.id;
+    const misfiledChecksum = `chk-${SEED}-${misfiled.candidateId}-wrong-shift`;
+    await fetch(`${config.services.simulators}/scanning-hub/upload-batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        hubId: 'HUB-02',
+        batchChecksum: `batch-${SEED}-wrong-shift`,
+        sheets: [{ candidateId: misfiled.candidateId, shiftId: otherShift, imageChecksum: misfiledChecksum, responses: { '1': 'A' } }],
+      }),
+    });
+    await pollUntil(async () => {
+      const sh = await prisma.answerSheet.findUnique({ where: { imageChecksum: misfiledChecksum } });
+      return sh?.status === 'WRONG_SHIFT';
+    }, 10000, 'sheet for a shift the candidate does not sit flagged WRONG_SHIFT');
+    const misfiledScores = await prisma.score.count({ where: { candidateId: misfiled.candidateId } });
+    assert.equal(misfiledScores, 1, 'Only the sheet for the allocated shift is scored');
 
     const absentTarget = allocs[2];
     await fetch(`${config.services.scoring}/attendance/sync`, {

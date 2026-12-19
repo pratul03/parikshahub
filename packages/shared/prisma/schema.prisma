@@ -273,6 +273,16 @@ model CandidateInfo {
   @@schema("scoring_svc")
 }
 
+/// The shift each candidate is allocated to, learned from allocation events.
+model CandidateShift {
+  candidateId String   @id @map("candidate_id") @db.Uuid
+  shiftId     String   @map("shift_id")
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@map("candidate_shifts")
+  @@schema("scoring_svc")
+}
+
 model ScanBatch {
   id             String   @id @db.Uuid
   hubId          String   @map("hub_id")

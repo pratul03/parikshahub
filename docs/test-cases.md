@@ -47,7 +47,7 @@ Result: **all pass locally, with seeds 42 and 7.**
 | S4 | Admit cards, worker killed | Starts bulk generation, starts and SIGKILLs an extra worker | Every candidate has a valid card (no gaps) and no one has two (no duplicates) | 40 cards, not 9 lakh |
 | S5 | Photo update jumps the queue | Updates one candidate's photo | A new card version is VALID; the old card is INVALIDATED and its QR shows invalid | Does not prove it ran ahead of a bulk run in progress |
 | S6 | Reads during generation | 10 parallel admit-card lookups during generation | Every response is 200 or 404, none fail | 10 reads, not thousands |
-| S7 | Resumable, duplicate upload | Hub upload breaks after chunk 0, resumes, then sends the same batch again | Duplicate batch reported as deduplicated; every uploaded image stored exactly once; readable sheets scored | — |
+| S7 | Resumable, duplicate upload | Hub upload breaks after chunk 0, resumes, then sends the same batch again; another hub uploads a sheet for a shift the candidate does not sit | Duplicate batch reported as deduplicated; every uploaded image stored exactly once; readable sheets scored; the wrong-shift sheet is flagged WRONG_SHIFT and the candidate keeps exactly one score | — |
 | S8 | Review queue | One unreadable sheet | Other sheets score without waiting; publishing returns 409 while a sheet needs review; resolving it finishes scoring | — |
 | S9 | Objection refund | Files an objection, then two concurrent "upheld" calls | Exactly one objection fee and exactly one refund for that objection | Not run with 12,000 objections |
 | S10 | Revised key | Revised key for S1: one question with two answers, one dropped | All S1 scores move to key v2; publishing returns 409 mid-rescore; every rescored mark carries a score trace | The trace is checked to exist, not its content |
@@ -68,7 +68,7 @@ Result: **all pass locally, with seeds 42 and 7.**
 | 1. Fee charged once, refund once | No candidate has two exam-fee entries; no objection has two refund entries | — |
 | 2. No centre and shift overfilled | Allocated ≤ seats and ground-floor allocated ≤ ground-floor seats, for every centre and shift | — |
 | 3. One seat per candidate | No candidate holds two active seats | — |
-| 4. No sheet lost or scored twice | No sheet has two scores; no corrupt or absent sheet has a score; every sheet marked SCORED has its score (S7 also checks each uploaded image is stored once) | — |
+| 4. No sheet lost or scored twice | No sheet has two scores; no candidate is scored in two shifts; no corrupt, absent or wrong-shift sheet has a score; every sheet marked SCORED has its score (S7 also checks each uploaded image is stored once) | — |
 | 5. Every mark traces to sheet, key and normalisation version | Every score has a sheet image, cites a key version that exists, and cites a normalisation run that exists | — |
 | 6. Published only when final; nobody sees early | S8, S10 and S12 assertions | — |
 | 7. Every correction is a numbered revision with a reason | Revisions run 1..n without gaps, each with a reason; no candidate-facing revision lacks a reason (S14 checks the candidate sees it) | — |

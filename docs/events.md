@@ -29,10 +29,10 @@ All domain events are persisted in the producer's `outbox_events` table inside t
 | `CandidatePhotoUpdated` | v1 | `application-service` | `allocation-service` | `candidateId`, `photoKey`, `photoVersion`, `priority: true` |
 | `ObjectionFiled` | v1 | `application-service` | (audit/outbox) | `objectionId`, `candidateId`, `shiftId`, `questionNo` |
 | `ObjectionUpheld` | v1 | `application-service` | (audit/outbox) | `objectionId`, `candidateId`, `refundAmountPaise` |
-| `CandidateAllocated` | v1 / v2 | `allocation-service` | `read-model-service` | `candidateId`, `centreId`, `shiftId`, `seatNumber`, `seatType` |
+| `CandidateAllocated` | v1 / v2 | `allocation-service` | `read-model-service`, `scoring-service` (records the candidate's shift; flags sheets for any other shift) | `candidateId`, `centreId`, `shiftId`, `seatNumber`, `seatType` |
 | `AdmitCardInvalidated` | v1 | `allocation-service` | `read-model-service` | `candidateId`, `qrToken`, `version`, `reason` |
 | `AdmitCardGenerated` | v1 | `admit-card-worker` | `read-model-service` | `candidateId`, `qrToken`, `pdfS3Key`, `version` |
-| `CentreCancelledReallocated` | v1 | `allocation-service` | `notification-service` | `candidateId`, `oldCentreId`, `newCentreId`, `newSeatNumber`, `version` |
+| `CentreCancelledReallocated` | v1 | `allocation-service` | `notification-service`, `scoring-service` (records the new shift) | `candidateId`, `oldCentreId`, `newCentreId`, `newSeatNumber`, `version` |
 | `CorruptSheetDetected` | v1 | `scoring-worker` | `notification-service` (raises an operations alert, `GET /alerts`) | `sheetId`, `candidateId`, `shiftId`, `reason` |
 | `AbsentSheetFlagged` | v1 | `scoring-service` | (audit/outbox) | `candidateId`, `shiftId`, `sheetId` |
 | `ResultPublished` | v1 / v2 | `scoring-service` | `notification-service`, `read-model-service` | `candidateId`, `revisionNumber`, `rawMarks`, `normalisedMarks`, `rank`, `publishAt`, `revisionReason` |
