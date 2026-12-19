@@ -67,12 +67,12 @@ Sign in on the UI (http://localhost or http://localhost:3000). Every API call ca
 
 Any seeded candidate can sign in with their roll number and date of birth (a helpdesk login can look them up). Ten failed attempts lock an account for 15 minutes. Staff passwords come from `DEMO_USERS` (`username:password,...`) and can be changed per deployment.
 
-**Secrets.** `JWT_SECRET`, `GATEWAY_SECRET`, `HMAC_SECRET` and `S3_ACCESS_KEY`/`S3_SECRET_KEY` default to public development values so `docker compose up` works with no setup. The deploy workflow generates real ones once on the server (`~/.parikshahub.env`, never committed) and sets `REQUIRE_SECRETS=1`, which makes every service refuse to start with the defaults.
+**Secrets.** `JWT_SECRET`, `GATEWAY_SECRET`, `HMAC_SECRET` and `S3_ACCESS_KEY`/`S3_SECRET_KEY` default to public development values so `docker compose up` works with no setup. Setting `REQUIRE_SECRETS=1` makes every service refuse to start with the defaults.
 
 ## Links
 - **GitHub Repository**: https://github.com/pratul03/parikshahub
 - **Walkthrough Video**: `<Add Google Drive / Loom link before submission>`
-- **Live deployment**: not required for this assessment; the platform is meant to be run locally as above. An optional demo copy was deployed at https://parikshahub-six.vercel.app/ and may be offline.
+- **Live deployment**: Not deployed (runs locally via `docker compose up --build` or `pnpm dev:local`).
 
 ## Documentation Index
 - [Solution Document](docs/solution.md) — Requirements, conflicts resolved, architecture diagram, ADRs, scenario table, limitations, AI usage
