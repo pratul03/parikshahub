@@ -2,7 +2,7 @@
   "name": "@parikshahub/notification-service",
   "version": "1.0.0",
   "type": "module",
-  "scripts": { "build": "tsc", "start": "node dist/index.js" },
+  "scripts": { "build": "tsc", "start": "node dist/index.js", "start:worker": "node dist/worker.js" },
   "dependencies": {
     "@parikshahub/shared": "workspace:*",
     "cors": "^2.8.5",

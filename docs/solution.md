@@ -43,7 +43,7 @@ flowchart LR
 
   AllocSvc -->|BullMQ Priority| AdmitW[admit-card-worker]
   ScoringSvc -->|BullMQ| ScanW[scoring-worker]
-  NotifSvc -->|BullMQ 100/s| SmsW[SMS / WhatsApp / Dept Workers]
+  NotifSvc -->|BullMQ 100/s| SmsW[notification-worker: SMS / WhatsApp / Dept webhooks]
 
   AdmitW --> S3[(S3-Compatible Store)]
   ScanW --> S3
@@ -56,7 +56,7 @@ flowchart LR
 - **`application-service` (`app_svc`)**: Owns candidate profiles, photos, fee/objection ledger. Chosen as the source of truth for applicant identity and money.
 - **`allocation-service` (`alloc_svc`) + `admit-card-worker`**: Owns centres, shifts, capacity locks, deterministic seat assignments, and admit card lifecycle. Separated so heavy PDF/S3 generation scales independently in workers.
 - **`scoring-service` (`scoring_svc`) + `scoring-worker`**: Owns scan batches, attendance, review queue, versioned answer keys, normalisation, and merit history. Separated so CPU/DB-heavy re-scoring never impacts read lookups.
-- **`notification-service` (`notif_svc`)**: Owns channel deduplication, SMS rate-limiting, WhatsApp fallback, and HMAC-signed department webhook delivery.
+- **`notification-service` (`notif_svc`) + `notification-worker`**: Owns channel deduplication, SMS rate-limiting, WhatsApp fallback, and HMAC-signed department webhook delivery. The service decides what is due (on the virtual clock) and enqueues it; the worker only sends and records the outcome, so on result day it scales on its own (`--scale notification-worker=N`) while BullMQ's queue-wide limiter keeps SMS at the vendor's 100/s however many copies run.
 - **`read-model-service` (`read_svc`)**: CQRS projection + Redis cache. Owns zero write workflows; serves admit card status, QR checks, and gated results even when upstream services are down.
 
 ## 5. Architecture Decision Records (ADRs)
@@ -95,6 +95,8 @@ flowchart LR
 - **Demo staff accounts**: Staff log in with shared demo passwords (`DEMO_USERS`) published in the README so reviewers can use every role; a real board would use SSO. Candidates log in with roll number + date of birth, rate-limited per account. Tokens are stateless, so signing out does not revoke a token before its 12 h expiry.
 - **Object store access check**: The built-in S3 store accepts a request whose SigV4 credential names its access key; it does not recompute the signature. It is also unreachable from the public proxy.
 - **Out-of-order attendance**: Attendance records are applied as they arrive, so an older record that arrives after a newer one wins. A fix would keep `recordedAt` and ignore records older than the stored one.
+- **Allocation runs inside the request**: `POST /allocations/run` allocates every candidate inside one HTTP request and transaction, not in a queued worker as the brief asks for bulk work. It is deterministic and idempotent, and at the tested size (40 candidates) it takes well under a second, but at 9 lakh one request would be slow and a crash would redo the whole run. The fix keeps the same algorithm: the endpoint enqueues an allocation job; an `allocation-worker` walks candidates in their fixed sort order in batches of, say, 5,000, commits each batch with its outbox events, and records the last candidate done, so a restarted worker resumes from there. Because each choice depends on the seats already taken, the batches run one after another (one worker at a time), which still keeps the API responsive and makes the run resumable.
+- **Shared Prisma client and one backend image**: Every service uses one Prisma schema and client covering all five schemas, and all services run from one Docker image, so a deploy rebuilds and restarts every service. Ownership of tables is kept by convention (only the scenario runner reads across schemas), not enforced by the database. Next steps would be a Prisma schema and database user per service, granted only its own schema, and an image per service so CI restarts only what changed.
 - **Scale of automated runs**: The scenario runner uses 40 candidates and 4 centres; 9-lakh behaviour is argued in `docs/operations.md`, not demonstrated.
 - **PDF generation**: Admit card PDFs are lightweight structured PDF/text payloads stored in S3 rather than rendered with a headless browser or heavy PDF library.
 - **Single-node Redis/Postgres**: Local tests run against a single Postgres and Redis instance; full 9-lakh scale requires connection pooling (PgBouncer) and read replicas as detailed in `docs/operations.md`.

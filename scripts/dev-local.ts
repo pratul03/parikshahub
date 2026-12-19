@@ -38,6 +38,7 @@ async function main() {
   startProc('scoring-svc', 'pnpm', ['exec', 'tsx', 'services/scoring-service/src/index.ts']);
   startProc('scoring-worker-1', 'pnpm', ['exec', 'tsx', 'services/scoring-service/src/worker.ts']);
   startProc('notif-svc', 'pnpm', ['exec', 'tsx', 'services/notification-service/src/index.ts']);
+  startProc('notif-worker-1', 'pnpm', ['exec', 'tsx', 'services/notification-service/src/worker.ts']);
   startProc('read-svc', 'pnpm', ['exec', 'tsx', 'services/read-model-service/src/index.ts']);
   startProc('web', 'pnpm', ['--filter', '@parikshahub/web', 'dev']);
 

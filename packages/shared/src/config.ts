@@ -12,7 +12,7 @@ function parseDemoUsers(raw: string): Record<string, string> {
 }
 
 export const config = {
-  databaseUrl: process.env.DATABASE_URL || 'postgres://pratulmakar@localhost:5432/parikshahub',
+  databaseUrl: process.env.DATABASE_URL || 'postgres://postgres:postgres@localhost:5432/parikshahub',
   redisUrl: process.env.REDIS_URL || 'redis://localhost:6379',
   s3Endpoint: process.env.S3_ENDPOINT || 'http://localhost:4006/s3',
   s3Bucket: process.env.S3_BUCKET || 'parikshahub',

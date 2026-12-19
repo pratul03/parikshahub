@@ -6,6 +6,6 @@ export default defineConfig({
     path: 'prisma/migrations',
   },
   datasource: {
-    url: process.env.DATABASE_URL || 'postgres://pratulmakar@localhost:5432/parikshahub',
+    url: process.env.DATABASE_URL || 'postgres://postgres:postgres@localhost:5432/parikshahub',
   },
 });

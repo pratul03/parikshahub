@@ -149,6 +149,20 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # SMS, WhatsApp and department-webhook senders. Scale on result day with
+  #   docker compose up -d --scale notification-worker=4
+  notification-worker:
+    <<: *backend
+    command: ["node", "services/notification-service/dist/worker.js"]
+    environment:
+      <<: *secrets
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
+      REDIS_URL: redis://redis:6379
+      SIMULATORS_URL: http://simulators:4006
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
   read-model-service:
     <<: *backend
     command: ["node", "services/read-model-service/dist/index.js"]

@@ -11,7 +11,6 @@ import {
   startStreamConsumer,
   withIdempotentEvent,
   createQueue,
-  createManagedWorker,
   enqueueJob,
   signHmac,
   getVirtualNow,
@@ -288,129 +287,6 @@ async function handleDomainEvent(envelope: EventEnvelope) {
   });
 }
 
-function startWorkers() {
-  createManagedWorker<{
-    notificationId: string;
-    candidateId: string;
-    eventKey: string;
-    payload: Record<string, unknown>;
-  }>(
-    QUEUES.SMS_DISPATCH,
-    SERVICE_NAME,
-    async (job) => {
-      const { notificationId, candidateId, payload } = job.data;
-      const row = await prisma.notification.findUnique({ where: { id: notificationId } });
-      if (!row || row.status !== 'QUEUED') return { skipped: true, status: row?.status };
-      const contact = await prisma.candidateContact.findUnique({ where: { candidateId } });
-      const phone = contact?.phone || '9999999999';
-      // clientRef = notificationId: if we crash after the vendor accepted but
-      // before we record SENT, the retry is deduplicated by the vendor.
-      const res = await fetch(`${config.services.simulators}/sms/send`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...internalAuthHeaders(SERVICE_NAME) },
-        body: JSON.stringify({ phone, message: payload.message, clientRef: notificationId }),
-      });
-      if (!res.ok) throw new Error(`SMS vendor error: ${res.status}`);
-      const data = (await res.json()) as { msgId: string };
-      await prisma.notification.updateMany({
-        where: { id: notificationId, status: 'QUEUED' },
-        data: { status: 'SENT', vendorMsgId: data.msgId, updatedAt: new Date() },
-      });
-      return data;
-    },
-    { concurrency: 20, limiter: { max: 100, duration: 1000 } }
-  );
-
-  createManagedWorker<{
-    notificationId: string;
-    candidateId: string;
-    eventKey: string;
-    payload: Record<string, unknown>;
-  }>(
-    QUEUES.WHATSAPP_DISPATCH,
-    SERVICE_NAME,
-    async (job) => {
-      const { notificationId, candidateId, payload } = job.data;
-      const row = await prisma.notification.findUnique({ where: { id: notificationId } });
-      if (!row || row.status !== 'QUEUED') return { skipped: true, status: row?.status };
-      const contact = await prisma.candidateContact.findUnique({ where: { candidateId } });
-      const phone = contact?.phone || '9999999999';
-      const res = await fetch(`${config.services.simulators}/whatsapp/send`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...internalAuthHeaders(SERVICE_NAME) },
-        body: JSON.stringify({ phone, message: payload.message, clientRef: notificationId }),
-      });
-      if (!res.ok) throw new Error(`WhatsApp vendor error: ${res.status}`);
-      const data = (await res.json()) as { msgId: string };
-      await prisma.notification.updateMany({
-        where: { id: notificationId, status: 'QUEUED' },
-        data: { status: 'DELIVERED', vendorMsgId: data.msgId, updatedAt: new Date() },
-      });
-      return data;
-    },
-    { concurrency: 10 }
-  );
-
-  createManagedWorker<{
-    deliveryId: string;
-    departmentId: string;
-    payload: Record<string, unknown>;
-    signature: string;
-  }>(
-    QUEUES.DEPT_WEBHOOK,
-    SERVICE_NAME,
-    async (job) => {
-      const { deliveryId, departmentId, payload, signature } = job.data;
-      const delivery = await prisma.departmentDelivery.findUnique({ where: { id: deliveryId } });
-      if (!delivery || delivery.status !== 'QUEUED') return { skipped: true, status: delivery?.status };
-      const dept = await prisma.department.findUnique({ where: { id: departmentId } });
-      const url = dept?.webhookUrl || `${config.services.simulators}/departments/${departmentId}/webhook`;
-
-      const attempts = delivery.attempts + 1;
-      let errorText: string | null = null;
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-ParikshaHub-Signature': `sha256=${signature}`,
-            'X-ParikshaHub-Delivery-Id': deliveryId,
-          },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(10_000),
-        });
-        if (!res.ok) errorText = `HTTP ${res.status}: ${await res.text()}`;
-      } catch (err) {
-        errorText = err instanceof Error ? err.message : String(err);
-      }
-
-      if (errorText) {
-        // Retry on a capped exponential schedule (5s, 10s, ... up to 10 min) for
-        // as long as it takes: a department that is down for a day still gets it.
-        const delayMs = Math.min(5_000 * 2 ** Math.min(attempts - 1, 7), 10 * 60_000);
-        await prisma.departmentDelivery.update({
-          where: { id: deliveryId },
-          data: {
-            status: 'FAILED',
-            attempts,
-            lastError: errorText,
-            nextAttemptAt: new Date(Date.now() + delayMs),
-            updatedAt: new Date(),
-          },
-        });
-        return { delivered: false, attempts, retryInMs: delayMs };
-      }
-
-      await prisma.departmentDelivery.update({
-        where: { id: deliveryId },
-        data: { status: 'DELIVERED', attempts, deliveredAt: new Date(), lastError: null, updatedAt: new Date() },
-      });
-      return { delivered: true };
-    },
-    { concurrency: 5 }
-  );
-}
-
 const STALE_QUEUED_MS = 60_000;
 
 /**
@@ -505,7 +381,6 @@ function startDispatcher(intervalMs = 1000) {
 
 async function start() {
   startOutboxRelay('notif_svc', SERVICE_NAME);
-  startWorkers();
   startDispatcher();
   startStreamConsumer({
     groupName: 'notif-svc-group',

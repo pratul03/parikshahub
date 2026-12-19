@@ -2,21 +2,26 @@
 
 Event-driven, fault-tolerant recruitment examination platform covering candidate registration, idempotent fee & objection ledger, deterministic centre allocation, priority admit card generation, resumable OMR scan ingestion, versioned answer key scoring, normalisation, gated result publication, and multi-channel notifications.
 
-## Quick Start (One Command)
+## Quick Start (One Command, Runs Locally)
 
-### Option A: Container Runtime (Docker Compose)
+The platform runs entirely on your own machine; no cloud account or paid service is needed.
+
+### Option A: Docker Compose (recommended)
 ```bash
 git clone https://github.com/pratul03/parikshahub.git && cd parikshahub
 docker compose up --build
 ```
-This starts PostgreSQL, Redis, all 5 domain services, workers, fault-injectable simulators (with built-in S3-compatible store), Prisma migrations (`prisma migrate deploy`), demo seed data, the React frontend, and Caddy reverse proxy (`http://localhost:80`).
+This starts PostgreSQL, Redis, all 5 domain services, the admit-card, scoring and notification workers, fault-injectable simulators (with a built-in S3-compatible store), Prisma migrations, demo seed data, the React UI and a Caddy reverse proxy. Open **http://localhost** (through the proxy) or http://localhost:3000 (the UI directly). First build takes a few minutes.
 
-### Option B: Local Runtime (Node.js 22+, pnpm, PostgreSQL, Redis)
+### Option B: Node directly (Node.js 22+, pnpm, PostgreSQL, Redis already running)
 ```bash
 pnpm install
+# defaults: postgres://postgres:postgres@localhost:5432/parikshahub and redis://localhost:6379
+# override with DATABASE_URL / REDIS_URL if yours differ
 pnpm migrate
 pnpm dev:local
 ```
+Open http://localhost:3000.
 
 ## Running Tests, Scenario Runner, and Load Test
 
@@ -32,22 +37,26 @@ pnpm dev:local
   ```
 - **Scaled-Down Result Lookup Load Test** (run after `pnpm scenario` populates published results):
   ```bash
-  pnpm load-test
+  pnpm load-test            # warm cache
+  pnpm load-test -- --cold  # every lookup misses the cache
   ```
+  Measured numbers and where the system starts to struggle are in [docs/operations.md](docs/operations.md#2-scaled-down-load-test-results-measured-19-dec-2026).
 
 ## Scaling Workers Independently
 With Docker Compose:
 ```bash
-docker compose up -d --scale admit-worker=3 --scale scoring-worker=4
+docker compose up -d --scale admit-worker=3 --scale scoring-worker=4 --scale notification-worker=4
 ```
+Any single component can also be stopped, killed or restarted on its own, e.g. `docker compose kill scoring-worker` during a re-score, then `docker compose start scoring-worker`.
 Locally, start additional worker processes in separate terminals:
 ```bash
 pnpm exec tsx services/allocation-service/src/worker.ts
 pnpm exec tsx services/scoring-service/src/worker.ts
+pnpm exec tsx services/notification-service/src/worker.ts
 ```
 
 ## Demo Logins / Roles
-Sign in on the UI (`http://localhost:3000`, or the live URL). Every API call carries a signed token (HS256, 12 h); services ignore any `x-role` header.
+Sign in on the UI (http://localhost or http://localhost:3000). Every API call carries a signed token (HS256, 12 h); services ignore any `x-role` header.
 
 | Role | Sign in with | Can do |
 |---|---|---|
@@ -62,8 +71,8 @@ Any seeded candidate can sign in with their roll number and date of birth (a hel
 
 ## Links
 - **GitHub Repository**: https://github.com/pratul03/parikshahub
-- **Live URL**: https://parikshahub-six.vercel.app/
 - **Walkthrough Video**: `<Add Google Drive / Loom link before submission>`
+- **Live deployment**: not required for this assessment; the platform is meant to be run locally as above. An optional demo copy was deployed at https://parikshahub-six.vercel.app/ and may be offline.
 
 ## Documentation Index
 - [Solution Document](docs/solution.md) — Requirements, conflicts resolved, architecture diagram, ADRs, scenario table, limitations, AI usage

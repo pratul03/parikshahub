@@ -83,7 +83,7 @@ jobs:
               postgres redis migrate simulators \
               application-service allocation-service admit-worker \
               scoring-service scoring-worker \
-              notification-service read-model-service \
+              notification-service notification-worker read-model-service \
               seed proxy
           "
 

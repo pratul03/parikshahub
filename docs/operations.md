@@ -5,29 +5,43 @@ The platform runs via `docker compose up --build` (or `pnpm dev:local` natively)
 - PostgreSQL 16/18 (5 isolated schemas: `app_svc`, `alloc_svc`, `scoring_svc`, `notif_svc`, `read_svc`)
 - Redis 7 (Streams event broker, BullMQ queues, Virtual Clock, read-model cache)
 - MinIO / Local S3 (photos, scan batches, admit card PDFs)
-- 5 Express/TypeScript services + standalone scalable `admit-worker` and `scoring-worker` + `simulators` + React/Vite UI
+- 5 Express/TypeScript services + standalone scalable `admit-worker`, `scoring-worker` and `notification-worker` + `simulators` + React/Vite UI
 
-## 2. Scaled-Down Load Test Results (Observed Locally)
-Executed `pnpm load-test` against `read-model-service` (`/results/:candidateId`, backed by Redis cache + PostgreSQL `read_svc.result_views`) on Apple Silicon Mac:
+## 2. Scaled-Down Load Test Results (measured 19 Dec 2026)
+`pnpm load-test` sends result lookups (`GET /results/:candidateId` on `read-model-service`) at rising concurrency. Every request carries that candidate's own signed token, exactly as on result day, so the numbers include token verification. Setup: one read-model process, Postgres and Redis all on one Apple M4 laptop (10 cores, 16 GB), with the load generator on the same machine; 38 candidates with published results from `pnpm scenario`.
 
-| Concurrency | Total Requests | Elapsed (s) | Throughput (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Errors |
-|---|---|---|---|---|---|---|---|
-| 25 | 500 | 0.06 | 7,711 | 1.75 | 7.28 | 25.29 | 0 |
-| 100 | 1,500 | 0.09 | 16,989 | 5.02 | 9.16 | 11.10 | 0 |
-| 250 | 2,500 | 0.13 | 18,588 | 12.66 | 21.07 | 26.52 | 0 |
-| 500 | 3,000 | 0.17 | 17,866 | 20.82 | 48.20 | 122.12 | 11 |
+**Warm cache** (`pnpm load-test`): the result is in Redis, which is the normal case after a candidate's first lookup.
 
-**Where the system starts to struggle**: At `concurrency=500`, throughput plateaus (~17.8k req/s), p99 jumps from `26.52ms` to `122.12ms`, and `11` socket/connection errors occur due to single-process Node.js event loop saturation and OS ephemeral port/backlog limits.
+| Concurrency | Requests | Throughput (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Errors |
+|---|---|---|---|---|---|---|
+| 25 | 4,000 | 15,475 | 1.2 | 3.3 | 6.5 | 0 |
+| 100 | 10,000 | 20,051 | 4.5 | 7.2 | 10.3 | 0 |
+| 250 | 15,000 | 20,804 | 11.8 | 16.7 | 24.8 | 0 |
+| 500 | 20,000 | 22,495 | 21.9 | 25.9 | 39.3 | 0 |
+| 1,000 | 20,000 | 20,559 | 47.1 | 56.4 | 92.0 | 0 |
+
+**Cold cache** (`pnpm load-test -- --cold`): each candidate's cached result is deleted just before the lookup, so every request goes to Postgres. This is the first minute after publication.
+
+| Concurrency | Requests | Throughput (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Errors |
+|---|---|---|---|---|---|---|
+| 25 | 4,000 | 8,518 | 2.5 | 4.1 | 5.1 | 0 |
+| 100 | 10,000 | 11,998 | 8.4 | 10.7 | 12.2 | 0 |
+| 250 | 15,000 | 12,660 | 19.9 | 27.3 | 30.4 | 0 |
+| 500 | 20,000 | 12,380 | 41.6 | 62.3 | 155.0 | 124 (connection resets) |
+| 1,000 | 20,000 | 11,503 | 85.2 | 134.3 | 547.4 | 790 (resets, broken pipes, connect timeouts) |
+
+**Where it starts to struggle.** A single read-model process tops out at about 20,000 lookups a second from cache and about 12,000 from the database. Beyond that, adding concurrency only adds queueing: latency doubles with each step while throughput stays flat. On the cold path, at 500 concurrent connections the process falls behind accepting connections and clients see resets; at 1,000 the p99 passes half a second. No request failed inside the service (its log has no errors), so the limit is one Node event loop, not Postgres. Caveats: the load generator shares the machine, and 38 candidates is a small, hot data set, so production numbers per process would be somewhat lower.
 
 ## 3. Scaling to Full Production (9 Lakh Applicants, 20 Lakh Lookups/Hour)
 - **Result Day (20 lakh lookups/hr = ~555 req/s average, ~3,000–5,000 req/s burst)**:
-  - A single `read-model-service` handles >15k req/s on Redis cache hits. Running 4–6 replicas behind a load balancer + CDN/API Gateway easily absorbs 20 lakh/hr with >10x headroom.
+  - Measured above: one `read-model-service` process serves ~20k lookups/s from cache and ~12k/s cold. Even the cold figure is ~20x the hourly average and 2–4x the burst, so 3–4 replicas behind a load balancer cover result day with room to lose one.
   - **What breaks first**: Cache misses at the exact publication minute (thundering herd). Mitigation: pre-warm `read:result:<candidateId>` in Redis during the `DRAFT -> SCHEDULED` window before `publishAt`.
 - **Admit Card Release (9 lakh PDFs in 48 hours = ~5.2 PDFs/sec average)**:
   - With 10 `admit-worker` replicas at concurrency 10 (~50–100 PDFs/sec), 9 lakh PDFs complete in **~2.5 to 5 hours**, leaving ample buffer.
   - Priority lane (`priority: 1`) ensures photo updates & centre cancellations finish in <1 second even during the bulk run.
 - **Notifications (9 lakh within 30 minutes = 500/sec)**:
   - Note: A single SMS vendor capped at **100/sec** takes `900,000 / 100 = 9,000s = 2.5 hours`. To meet 30 minutes, we either provision 5 SMS vendor accounts/routes (5 × 100/s = 500/s) or route overflow to WhatsApp/Email queues.
+  - Sending runs in `notification-worker`, separate from the notification API, so it scales with `docker compose up -d --scale notification-worker=N`. The SMS limit is BullMQ's queue-wide limiter, so it stays at the vendor's 100/s however many copies run; extra copies help WhatsApp and department webhooks, and a second SMS route would be a second queue with its own limit. The scenario runner passes with two notification workers running.
 
 ## 4. How Marks & Money Stay Correct
 - **Money**: `app_svc.ledger_entries` enforces `UNIQUE (entry_type, reference_id)`. Concurrent callbacks, delayed retries, and reconciliations cannot double-charge or double-refund.

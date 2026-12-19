@@ -1,4 +1,9 @@
-import { config, getPrisma, signToken } from '@parikshahub/shared';
+import { config, getPrisma, getRedis, signToken } from '@parikshahub/shared';
+
+// --cold: drop each candidate's cached result just before looking it up, so
+// every request takes the database path (the first minute of result day).
+const COLD = process.argv.includes('--cold');
+const redis = getRedis();
 
 const prisma = getPrisma();
 
@@ -18,6 +23,11 @@ const authFor = (cid: string) => {
 async function runStage(candidateIds: string[], concurrency: number, totalRequests: number) {
   const latencies: number[] = [];
   let errors = 0;
+  const errorKinds: Record<string, number> = {};
+  const fail = (kind: string) => {
+    errors++;
+    errorKinds[kind] = (errorKinds[kind] || 0) + 1;
+  };
   let completed = 0;
   const startAll = performance.now();
 
@@ -26,15 +36,17 @@ async function runStage(candidateIds: string[], concurrency: number, totalReques
       const idx = completed++;
       if (idx >= totalRequests) return;
       const cid = candidateIds[idx % candidateIds.length];
+      if (COLD) await redis.del(`read:result:${cid}`);
       const t0 = performance.now();
       try {
         const res = await fetch(`${config.services.readModel}/results/${cid}`, {
           headers: { Authorization: authFor(cid) },
         });
-        if (!res.ok) errors++;
+        if (!res.ok) fail(`HTTP ${res.status}`);
         await res.arrayBuffer();
-      } catch {
-        errors++;
+      } catch (err) {
+        const e = err as { cause?: { code?: string }; message?: string };
+        fail(e.cause?.code || e.message || 'unknown');
       }
       latencies.push(performance.now() - t0);
     }
@@ -53,6 +65,7 @@ async function runStage(candidateIds: string[], concurrency: number, totalReques
     p95Ms: percentile(latencies, 95),
     p99Ms: percentile(latencies, 99),
     errors,
+    ...(errors > 0 ? { errorKinds } : {}),
   };
 }
 
@@ -68,12 +81,16 @@ async function main() {
   }
   const candidateIds = rows.map((r) => r.candidateId);
 
-  console.log(`=== ParikshaHub Scaled-Down Result Lookup Load Test (${candidateIds.length} distinct candidates) ===`);
+  console.log(
+    `=== ParikshaHub Scaled-Down Result Lookup Load Test (${candidateIds.length} distinct candidates, ${COLD ? 'cold: every lookup misses the cache' : 'warm cache'}) ===`
+  );
   const stages = [
-    { concurrency: 25, total: 500 },
-    { concurrency: 100, total: 1500 },
-    { concurrency: 250, total: 2500 },
-    { concurrency: 500, total: 3000 },
+    // Long enough per stage (several seconds) for stable throughput numbers.
+    { concurrency: 25, total: 4000 },
+    { concurrency: 100, total: 10000 },
+    { concurrency: 250, total: 15000 },
+    { concurrency: 500, total: 20000 },
+    { concurrency: 1000, total: 20000 },
   ];
 
   for (const s of stages) {
@@ -81,6 +98,7 @@ async function main() {
     console.log(JSON.stringify(result));
   }
   await prisma.$disconnect();
+  redis.disconnect();
 }
 
 main().catch((err) => {

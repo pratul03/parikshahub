@@ -11,7 +11,7 @@ Last run: 19 Dec 2026 (runner and unit tests after the assertions were tightened
 | Unit and property tests | `pnpm test` | nothing running |
 | Scenario runner, all scenarios | `pnpm scenario -- --seed=42 --scenario=all` | full stack running |
 | One scenario | `pnpm scenario -- --seed=42 --scenario=7` (or `privacy`) | full stack running |
-| Load test | `pnpm load-test` | full stack running |
+| Load test | `pnpm load-test` (warm) and `pnpm load-test -- --cold` | full stack running, after `pnpm scenario` |
 | Live scenarios | Scenarios tab in the UI, signed in as controller | live site |
 
 The scenario runner wipes and re-seeds its database, so run it only against a local or throwaway stack. The live Scenarios tab works on top of existing data instead.
@@ -82,7 +82,7 @@ The UI's Scenarios tab runs the same scenarios against the live site. Scenarios 
 
 ## 4. Load test (`scripts/load-test.ts`)
 
-Result lookups with each candidate's own token at rising concurrency. Numbers and the point where it struggles are in `docs/operations.md` section 1. Throughput plateaus at about 17.8k requests a second at concurrency 500, where p99 rises to 122 ms with 11 connection errors. These numbers were measured before token checks were added and have not been re-measured.
+Result lookups with each candidate's own token at concurrency 25 to 1,000, warm (`pnpm load-test`) and cold (`pnpm load-test -- --cold`, every lookup misses the cache). Measured 19 Dec 2026 on one laptop: about 20,000 lookups a second from cache with no errors up to 1,000 connections, about 12,000 cold, with connection resets from 500 cold connections. Full tables and where it struggles are in `docs/operations.md` section 2.
 
 ## 5. Live checks on 19 Dec 2026
 
