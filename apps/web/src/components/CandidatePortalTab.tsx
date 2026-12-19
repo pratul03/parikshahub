@@ -27,19 +27,61 @@ export function CandidatePortalTab({
   isCandidateView?: boolean;
 }) {
   const [filterText, setFilterText] = useState('');
+  const [searchResults, setSearchResults] = useState<any[] | null>(null);
+  const [searchTotal, setSearchTotal] = useState<number | null>(null);
+  const [searching, setSearching] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [photoUrl, setPhotoUrl] = useState<string>('');
   const [uploadMsg, setUploadMsg] = useState<string>('');
+  const [uploadKind, setUploadKind] = useState<'idle' | 'info' | 'success' | 'error'>('idle');
   const [uploading, setUploading] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const selectedCandidate = candidates.find((c) => c.id === selectedCandidateId);
-  const filteredCandidates = filterText.trim()
-    ? candidates.filter((c) =>
-        `${c.rollNumber} ${c.name}`.toLowerCase().includes(filterText.trim().toLowerCase())
-      )
-    : candidates;
+  // Server-side search across all candidates when staff types in the filter box
+  useEffect(() => {
+    if (isCandidateView) return;
+    const q = filterText.trim();
+    if (!q) {
+      setSearchResults(null);
+      setSearchTotal(null);
+      setSearching(false);
+      return;
+    }
+    let active = true;
+    setSearching(true);
+    const timer = setTimeout(() => {
+      fetch(`${appApi}/candidates?limit=50&q=${encodeURIComponent(q)}`)
+        .then((r) => r.json())
+        .then((data) => {
+          if (!active) return;
+          const rows = data.candidates || [];
+          setSearchResults(rows);
+          setSearchTotal(typeof data.total === 'number' ? data.total : rows.length);
+          if (rows.length > 0 && !rows.some((c: any) => c.id === selectedCandidateId)) {
+            setSelectedCandidateId(rows[0].id);
+          }
+        })
+        .catch(() => {
+          if (active) {
+            setSearchResults([]);
+            setSearchTotal(0);
+          }
+        })
+        .finally(() => {
+          if (active) setSearching(false);
+        });
+    }, 250);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [appApi, filterText, isCandidateView]);
+
+  const displayedCandidates = !isCandidateView && searchResults !== null ? searchResults : candidates;
+  const selectedCandidate =
+    displayedCandidates.find((c) => c.id === selectedCandidateId) ||
+    candidates.find((c) => c.id === selectedCandidateId);
 
   // Generate scannable QR image whenever admitView.qrToken changes
   useEffect(() => {
@@ -94,11 +136,21 @@ export function CandidatePortalTab({
   async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file || !selectedCandidateId) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setUploadKind('error');
+      setUploadMsg('Upload rejected: please select a PNG, JPEG, or WebP image file.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
     if (file.size > 2 * 1024 * 1024) {
-      setUploadMsg('Please pick an image smaller than 2 MB.');
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+      setUploadKind('error');
+      setUploadMsg(`Upload blocked: selected image is ${sizeMb} MB. Please pick an image smaller than 2 MB.`);
+      if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
     setUploading(true);
+    setUploadKind('info');
     setUploadMsg('Uploading photo to S3 & queuing priority admit card...');
     try {
       const dataUrl = await new Promise<string>((resolve, reject) => {
@@ -114,10 +166,12 @@ export function CandidatePortalTab({
       }).then((x) => x.json());
       if (r.error) throw new Error(r.error);
       setPhotoUrl(dataUrl);
+      setUploadKind('success');
       setUploadMsg(`Photo updated to v${r.photoVersion}. Priority admit card regeneration queued.`);
       onLog(`Photo updated -> v${r.photoVersion} (priority admit card queued)`);
       setTimeout(() => void onReload(selectedCandidateId), 900);
     } catch (err: any) {
+      setUploadKind('error');
       setUploadMsg(`Upload failed: ${err.message}`);
     } finally {
       setUploading(false);
@@ -145,6 +199,7 @@ export function CandidatePortalTab({
       URL.revokeObjectURL(url);
       onLog(`Downloaded admit card PDF for ${selectedCandidate?.rollNumber || selectedCandidateId}`);
     } catch (err: any) {
+      setUploadKind('error');
       setUploadMsg(`PDF download failed: ${err.message}`);
     } finally {
       setDownloadingPdf(false);
@@ -165,10 +220,10 @@ export function CandidatePortalTab({
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
             <input
               className="input"
-              placeholder="Filter by roll no. or name..."
+              placeholder="Search all candidates (roll no. / name)..."
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
-              style={{ minWidth: 210 }}
+              style={{ minWidth: 250 }}
             />
             <select
               className="select"
@@ -176,12 +231,19 @@ export function CandidatePortalTab({
               onChange={(e) => setSelectedCandidateId(e.target.value)}
               style={{ minWidth: 320 }}
             >
-              {filteredCandidates.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.rollNumber} — {c.name} ({c.feeStatus})
-                </option>
-              ))}
+              {displayedCandidates.length === 0 ? (
+                <option value="">{searching ? 'Searching...' : 'No matching candidates'}</option>
+              ) : (
+                displayedCandidates.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.rollNumber} — {c.name} ({c.feeStatus})
+                  </option>
+                ))
+              )}
             </select>
+            {searchTotal !== null && !searching && (
+              <span className="badge badge-blue">{searchTotal.toLocaleString()} match(es)</span>
+            )}
             <button className="btn btn-secondary" onClick={() => void onReload(selectedCandidateId)}>
               Reload Status
             </button>
@@ -296,7 +358,34 @@ export function CandidatePortalTab({
             <p style={{ color: '#64748b', fontSize: 13 }}>Loading your application details...</p>
           )}
           {uploadMsg && (
-            <div style={{ marginTop: 10, fontSize: 12, color: uploadMsg.includes('failed') ? '#dc2626' : '#059669' }}>
+            <div
+              role={uploadKind === 'error' ? 'alert' : 'status'}
+              style={{
+                marginTop: 12,
+                padding: '9px 12px',
+                borderRadius: 8,
+                fontSize: 13,
+                fontWeight: 500,
+                background:
+                  uploadKind === 'error'
+                    ? '#fef2f2'
+                    : uploadKind === 'success'
+                    ? '#ecfdf5'
+                    : '#eff6ff',
+                border:
+                  uploadKind === 'error'
+                    ? '1px solid #fecaca'
+                    : uploadKind === 'success'
+                    ? '1px solid #a7f3d0'
+                    : '1px solid #bfdbfe',
+                color:
+                  uploadKind === 'error'
+                    ? '#b91c1c'
+                    : uploadKind === 'success'
+                    ? '#047857'
+                    : '#1e40af',
+              }}
+            >
               {uploadMsg}
             </div>
           )}

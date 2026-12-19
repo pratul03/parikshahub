@@ -217,13 +217,23 @@ app.post('/candidates', async (req, res) => {
 app.get('/candidates', requireRole(...STAFF_ROLES), async (req, res) => {
   const limit = Math.min(Number(req.query.limit || 50), 500);
   const offset = Number(req.query.offset || 0);
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const where = q
+    ? {
+        OR: [
+          { rollNumber: { contains: q, mode: 'insensitive' as const } },
+          { name: { contains: q, mode: 'insensitive' as const } },
+        ],
+      }
+    : undefined;
   const [candidates, total] = await Promise.all([
     prisma.candidate.findMany({
+      where,
       orderBy: { appliedAt: 'asc' },
       take: limit,
       skip: offset,
     }),
-    prisma.candidate.count(),
+    prisma.candidate.count({ where }),
   ]);
   res.json({ candidates, count: candidates.length, total });
 });
