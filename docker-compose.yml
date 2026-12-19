@@ -75,6 +75,8 @@ services:
       REDIS_URL: redis://redis:6379
       S3_ENDPOINT: http://simulators:4006/s3
       SIMULATORS_URL: http://simulators:4006
+      # The gateway calls back to this address, so it must be reachable from the simulators container.
+      APPLICATION_SERVICE_URL: http://application-service:4001
     ports:
       - "4001:4001"
     depends_on:
