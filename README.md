@@ -6,10 +6,10 @@ Event-driven, fault-tolerant recruitment examination platform covering candidate
 
 ### Option A: Container Runtime (Docker Compose)
 ```bash
-git clone <repo-url> && cd parikshahub
+git clone https://github.com/pratul03/parikshahub.git && cd parikshahub
 docker compose up --build
 ```
-This starts PostgreSQL, Redis, MinIO (S3), all 5 domain services, workers, fault-injectable simulators, database migrations, demo seed data, and the React frontend at `http://localhost:3000`.
+This starts PostgreSQL, Redis, all 5 domain services, workers, fault-injectable simulators (with built-in S3-compatible store), Prisma migrations (`prisma migrate deploy`), demo seed data, the React frontend, and Caddy reverse proxy (`http://localhost:80`).
 
 ### Option B: Local Runtime (Node.js 22+, pnpm, PostgreSQL, Redis)
 ```bash
@@ -54,7 +54,8 @@ The UI (`http://localhost:3000`) includes a **Demo Role** selector in the header
 - `Helpdesk` — inspect candidate status, QR verification, and correlation traces
 
 ## Links
-- **Live URL**: Not deployed (running locally per updated assessment instructions)
+- **GitHub Repository**: https://github.com/pratul03/parikshahub
+- **Live URL**: https://parikshahub-six.vercel.app/
 - **Walkthrough Video**: `<Add Google Drive / Loom link before submission>`
 
 ## Documentation Index
