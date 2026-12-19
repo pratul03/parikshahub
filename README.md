@@ -69,4 +69,5 @@ Any seeded candidate can sign in with their roll number and date of birth (a hel
 - [Solution Document](docs/solution.md) — Requirements, conflicts resolved, architecture diagram, ADRs, scenario table, limitations, AI usage
 - [OpenAPI Specification](docs/openapi.yaml) — All public, internal, and department endpoints
 - [Event & Queue Catalogue](docs/events.md) — Event schemas, v1/v2 versioning, producers/consumers, retry/DLQ rules, department HMAC verification
+- [Test Cases](docs/test-cases.md) — Every unit test, scenario and invariant check, what each proves, its last local and live result, and its gaps
 - [Operations Document](docs/operations.md) — Load test numbers, scaling to 9 lakh applicants, bottlenecks, monitoring, and cost estimate

@@ -105,6 +105,58 @@ async function checkAllInvariants() {
     _count: { _all: true },
   });
   assert.ok(dupNotifs.every((n) => n._count._all <= 1), 'Invariant 9 violated: duplicate notification on same channel');
+
+  // Invariant 4: no sheet lost or scored twice; flagged sheets never scored.
+  const scores = await prisma.score.findMany({ include: { sheet: true } });
+  const scoresPerSheet = new Map<string, number>();
+  for (const sc of scores) scoresPerSheet.set(sc.sheetId, (scoresPerSheet.get(sc.sheetId) || 0) + 1);
+  assert.ok([...scoresPerSheet.values()].every((n) => n === 1), 'Invariant 4 violated: a sheet was scored twice');
+  assert.ok(
+    scores.every((sc) => !['CORRUPT', 'FLAGGED_ABSENT'].includes(sc.sheet.status)),
+    'Invariant 4 violated: a corrupt or absent sheet carries a score'
+  );
+  const scoredWithoutScore = await prisma.answerSheet.count({ where: { status: 'SCORED', scores: { none: {} } } });
+  assert.equal(scoredWithoutScore, 0, 'Invariant 4 violated: a sheet marked SCORED has no score');
+
+  // Invariant 5: every mark traces to its sheet image, key version and normalisation version.
+  const keys = new Set((await prisma.answerKey.findMany()).map((k) => `${k.shiftId}:${k.version}`));
+  const runs = new Set((await prisma.normalisationRun.findMany()).map((r) => r.version));
+  for (const sc of scores) {
+    assert.ok(sc.sheet.s3Key, `Invariant 5 violated: score ${sc.id} has no sheet image`);
+    assert.ok(keys.has(`${sc.shiftId}:${sc.answerKeyVersion}`), `Invariant 5 violated: score ${sc.id} cites a missing key version`);
+    assert.ok(
+      sc.normalisationVersion === 0 || runs.has(sc.normalisationVersion),
+      `Invariant 5 violated: score ${sc.id} cites a missing normalisation run`
+    );
+  }
+
+  // Invariant 7: revisions are numbered 1..n without gaps, each with a reason.
+  const revisions = await prisma.publicationState.findMany({ orderBy: { revisionNumber: 'asc' } });
+  revisions.forEach((r, i) => {
+    assert.equal(r.revisionNumber, i + 1, 'Invariant 7 violated: revision numbers have a gap');
+    assert.ok(r.reason.trim().length > 0, `Invariant 7 violated: revision ${r.revisionNumber} has no reason`);
+  });
+  const viewsWithoutReason = await prisma.resultView.count({ where: { reason: '' } });
+  assert.equal(viewsWithoutReason, 0, 'Invariant 7 violated: a candidate-facing revision has no reason');
+
+  // Invariant 9: everyone with a result notification is reached on at least one channel.
+  const due = await prisma.notification.findMany({
+    where: { eventKey: { startsWith: 'RESULT_REV_' }, channel: 'SMS' },
+    select: { candidateId: true, eventKey: true, sendAfter: true },
+  });
+  const clock = await fetch(`${config.services.application}/clock`).then((r) => r.json() as Promise<{ virtualNow: string }>);
+  const dueNow = due.filter((n) => !n.sendAfter || n.sendAfter <= new Date(clock.virtualNow));
+  if (dueNow.length > 0) {
+    await pollUntil(async () => {
+      await fetch(`${config.services.notification}/notifications/reconcile-sms`, { method: 'POST' });
+      const reached = await prisma.notification.findMany({
+        where: { eventKey: { startsWith: 'RESULT_REV_' }, status: 'DELIVERED' },
+        select: { candidateId: true, eventKey: true },
+      });
+      const ok = new Set(reached.map((r) => `${r.candidateId}:${r.eventKey}`));
+      return dueNow.every((n) => ok.has(`${n.candidateId}:${n.eventKey}`));
+    }, 30000, 'Invariant 9: every result notification reached at least one channel');
+  }
 }
 
 async function runScenarios() {
@@ -116,11 +168,15 @@ async function runScenarios() {
     { id: 'S1', name: 'Shift 1', examDate: '2026-12-26', startTime: '09:00' },
     { id: 'S2', name: 'Shift 2', examDate: '2026-12-26', startTime: '14:00' },
   ];
+  // Small centres on purpose: 4 x 8 seats per shift cannot hold all 40
+  // candidates in one shift, so both shifts are used (normalisation and the
+  // Scenario 14 correction need two shifts), and after CTR-01 cancels the
+  // remaining 48 seats are tight enough to exercise capacity limits.
   const centres = [
-    { id: 'CTR-01', district: 'D1', name: 'Centre 1', totalSeats: 50, groundFloorSeats: 10 },
-    { id: 'CTR-02', district: 'D2', name: 'Centre 2', totalSeats: 50, groundFloorSeats: 10 },
-    { id: 'CTR-03', district: 'D3', name: 'Centre 3', totalSeats: 50, groundFloorSeats: 10 },
-    { id: 'CTR-04', district: 'D1', name: 'Centre 4', totalSeats: 50, groundFloorSeats: 10 },
+    { id: 'CTR-01', district: 'D1', name: 'Centre 1', totalSeats: 8, groundFloorSeats: 3 },
+    { id: 'CTR-02', district: 'D2', name: 'Centre 2', totalSeats: 8, groundFloorSeats: 3 },
+    { id: 'CTR-03', district: 'D3', name: 'Centre 3', totalSeats: 8, groundFloorSeats: 3 },
+    { id: 'CTR-04', district: 'D1', name: 'Centre 4', totalSeats: 8, groundFloorSeats: 3 },
   ];
   await fetch(`${config.services.allocation}/centres`, {
     method: 'POST',
@@ -229,6 +285,13 @@ async function runScenarios() {
       const cnt = await prisma.admitCard.count({ where: { status: 'VALID' } });
       return cnt === 40;
     }, 15000, 'all 40 admit cards VALID');
+    const validPerCandidate = await prisma.admitCard.groupBy({
+      by: ['candidateId'],
+      where: { status: 'VALID' },
+      _count: { _all: true },
+    });
+    assert.equal(validPerCandidate.length, 40, 'Every candidate must have a valid admit card (no gaps)');
+    assert.ok(validPerCandidate.every((c) => c._count._all === 1), 'No candidate may hold two valid admit cards (no duplicates)');
     console.log('PASS Scenarios 4 & 6: Admit cards finished with zero gaps after worker kill + concurrent reads');
   }
 
@@ -239,6 +302,10 @@ async function runScenarios() {
       orderBy: { candidateId: 'asc' },
     });
     const oldCard = await prisma.admitCard.findFirst({ where: { centreId: 'CTR-01' } });
+    const displaced = (
+      await prisma.allocation.findMany({ where: { centreId: 'CTR-01', status: 'ACTIVE' }, select: { candidateId: true } })
+    ).map((a) => a.candidateId);
+    assert.ok(displaced.length > 0, 'Scenario 3 needs candidates at the cancelled centre');
     await fetch(`${config.services.allocation}/centres/CTR-01/cancel`, { method: 'POST' });
     const afterOther = await prisma.allocation.findMany({
       where: { centreId: { not: 'CTR-01' }, candidateId: { in: beforeOther.map((r) => r.candidateId) } },
@@ -246,6 +313,32 @@ async function runScenarios() {
       orderBy: { candidateId: 'asc' },
     });
     assert.deepEqual(beforeOther, afterOther, 'Non-cancelled centre candidates must not move');
+
+    const moved = await prisma.allocation.findMany({ where: { candidateId: { in: displaced }, status: 'ACTIVE' } });
+    assert.equal(moved.length, displaced.length, 'Every displaced candidate must hold a new seat');
+    assert.ok(moved.every((a) => a.centreId !== 'CTR-01'), 'No one may stay at the cancelled centre');
+    await pollUntil(async () => {
+      const cards = await prisma.admitCard.findMany({ where: { candidateId: { in: displaced }, status: 'VALID' } });
+      return cards.length === displaced.length && cards.every((c) => c.centreId !== 'CTR-01');
+    }, 15000, 'reissued admit cards for every displaced candidate');
+    await pollUntil(async () => {
+      const n = await prisma.notification.groupBy({
+        by: ['candidateId'],
+        where: { candidateId: { in: displaced }, channel: 'SMS', eventKey: { startsWith: 'CENTRE_REALLOC' } },
+        _count: { _all: true },
+      });
+      return n.length === displaced.length;
+    }, 10000, 'every displaced candidate notified');
+    const notified = await prisma.notification.groupBy({
+      by: ['candidateId'],
+      where: { candidateId: { in: displaced }, channel: 'SMS', eventKey: { startsWith: 'CENTRE_REALLOC' } },
+      _count: { _all: true },
+    });
+    assert.ok(notified.every((n) => n._count._all === 1), 'Each displaced candidate is notified exactly once');
+    const bystanders = await prisma.notification.count({
+      where: { candidateId: { notIn: displaced }, eventKey: { startsWith: 'CENTRE_REALLOC' } },
+    });
+    assert.equal(bystanders, 0, 'Candidates who did not move must not be notified');
 
     if (oldCard) {
       await pollUntil(async () => {
@@ -255,7 +348,7 @@ async function runScenarios() {
         return qr.valid === false;
       }, 10000, 'old QR invalidated');
     }
-    console.log('PASS Scenario 3: Centre cancellation reallocated displaced only & invalidated old QR');
+    console.log(`PASS Scenario 3: ${displaced.length} displaced candidates moved, reissued and notified once; others untouched; old QR invalid`);
   }
 
   if (TARGET === 'all' || TARGET === '5') {
@@ -320,6 +413,23 @@ async function runScenarios() {
       const cnt = await prisma.score.count();
       return cnt >= 38;
     }, 15000, '38 readable sheets scored without waiting for review queue');
+    // Invariant 4: the broken upload, its resume and the duplicate batch leave
+    // exactly one sheet per uploaded image.
+    const storedSheets = await prisma.answerSheet.count({
+      where: { imageChecksum: { in: sheets.map((x) => x.imageChecksum) } },
+    });
+    assert.equal(storedSheets, sheets.length, 'Every uploaded sheet is stored exactly once');
+
+    // Scenario 16: the corrupt sheet is set aside and someone is told, once.
+    const corruptSheet = await prisma.answerSheet.findFirstOrThrow({
+      where: { imageChecksum: sheets[0].imageChecksum },
+    });
+    assert.equal(corruptSheet.status, 'CORRUPT', 'Corrupt image must be set aside, not scored');
+    await pollUntil(async () => {
+      const r = await fetch(`${config.services.notification}/alerts`);
+      const { alerts } = (await r.json()) as { alerts: Array<{ eventKey: string }> };
+      return alerts.filter((a) => a.eventKey === `CORRUPT_SHEET_${corruptSheet.id}`).length === 1;
+    }, 10000, 'operations alert raised for the corrupt sheet');
 
     const absentTarget = allocs[2];
     await fetch(`${config.services.scoring}/attendance/sync`, {
@@ -389,7 +499,13 @@ async function runScenarios() {
         body: JSON.stringify({ status: 'UPHELD' }),
       }),
     ]);
-    console.log('PASS Scenario 9: Upheld objection refunded exactly once');
+    const objLedger = await fetch(`${config.services.application}/candidates/${candidateIds[3]}/ledger`, {
+      headers: asCandidate(candidateIds[3]),
+    }).then((r) => r.json() as Promise<{ entries: Array<{ entryType: string; referenceId: string }> }>);
+    const forThis = (t: string) => objLedger.entries.filter((e) => e.entryType === t && e.referenceId === obj.id).length;
+    assert.equal(forThis('OBJECTION_FEE'), 1, 'Objection fee charged exactly once');
+    assert.equal(forThis('OBJECTION_REFUND'), 1, 'Upheld objection refunded exactly once under concurrent resolves');
+    console.log('PASS Scenario 9: Upheld objection charged once and refunded exactly once');
   }
 
   if (TARGET === 'all' || TARGET === '10' || TARGET === '11') {
@@ -435,18 +551,33 @@ async function runScenarios() {
     assert.equal(afterReplay.answerKeyVersion, 2, 'Stale scoring job must not overwrite revised-key marks');
     assert.equal(afterReplay.rawMarks, s1Score.rawMarks, 'Stale scoring job must not change marks');
     await scoringQueue.close();
+    const trace = afterReplay.scoreTrace as Record<string, unknown>;
+    assert.ok(trace && Object.keys(trace).length > 0, 'Every rescored mark carries a trace of how it was computed');
     console.log('PASS Scenarios 10 & 11: Revised key re-scoring survived worker crash');
   }
 
   if (TARGET === 'all' || ['12', '13', '14', '17', '18'].includes(TARGET)) {
-    await publishEventToStream(
-      buildEvent(
-        'scenario-runner',
-        'CandidateAllocated',
-        { candidateId: randomUUID(), centreId: 'CTR-02', shiftId: 'S1', seatNumber: 99, isGroundFloor: false },
-        1
-      )
+    // Scenario 17: an old producer (v1) and a new one (v2) emit the same
+    // event type side by side. Use a real allocation so the projection is
+    // checkable, and repeat its true values so no data changes.
+    const real = await prisma.allocation.findFirstOrThrow({ where: { status: 'ACTIVE' }, orderBy: { candidateId: 'asc' } });
+    const base = { candidateId: real.candidateId, centreId: real.centreId, shiftId: real.shiftId, seatNumber: real.seatNumber };
+    const v1 = buildEvent('scenario-runner', 'CandidateAllocated', { ...base, isGroundFloor: real.isGroundFloor }, 1);
+    const v2 = buildEvent(
+      'scenario-runner',
+      'CandidateAllocated',
+      { ...base, seatType: real.isGroundFloor ? 'GROUND_FLOOR' : 'REGULAR', scribeAssigned: false },
+      2
     );
+    await publishEventToStream(v1);
+    await publishEventToStream(v2);
+    await pollUntil(async () => {
+      const done = await prisma.readProcessedEvent.count({ where: { eventId: { in: [v1.eventId, v2.eventId] } } });
+      return done >= 2;
+    }, 10000, 'read model consumed both v1 and v2 events');
+    const view = await prisma.admitCardView.findUniqueOrThrow({ where: { candidateId: real.candidateId } });
+    assert.equal(view.centreId, real.centreId, 'v1/v2 events projected to the same centre');
+    assert.equal(view.seatNumber, real.seatNumber, 'v1/v2 events projected to the same seat');
 
     await fetch(`${config.services.simulators}/faults`, {
       method: 'POST',
@@ -471,7 +602,8 @@ async function runScenarios() {
     const normRes = await fetch(`${config.services.scoring}/normalisation/run`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reason: 'Final normalisation v1' }),
+      // Scenario 14 fault: S2's normalisation is wrong (found after publication).
+      body: JSON.stringify({ reason: 'Final normalisation v1', injectShiftOffset: { S2: 3 } }),
     });
     assert.equal(normRes.status, 200, 'Normalisation should run once scoring is complete');
 
@@ -526,18 +658,49 @@ async function runScenarios() {
       const wa = await prisma.notification.count({ where: { channel: 'WHATSAPP', status: 'DELIVERED' } });
       return silent >= 1 && wa >= silent;
     }, 20000, 'silently dropped SMS reached via WhatsApp');
+    const silent = await prisma.notification.findMany({ where: { channel: 'SMS', status: 'FAILED_SILENT' } });
+    await pollUntil(async () => {
+      const wa = await prisma.notification.findMany({ where: { channel: 'WHATSAPP', status: 'DELIVERED' } });
+      return silent.every((s) => wa.some((w) => w.candidateId === s.candidateId && w.eventKey === s.eventKey));
+    }, 20000, 'every silently dropped SMS has a delivered WhatsApp for the same message');
+    const whatsapps = await prisma.notification.findMany({ where: { channel: 'WHATSAPP' } });
+    assert.ok(
+      whatsapps.every((w) => silent.some((s) => s.candidateId === w.candidateId && s.eventKey === w.eventKey)),
+      'WhatsApp is used only for candidates the SMS did not reach (no duplicate reach)'
+    );
 
     await fetch(`${config.services.scoring}/normalisation/run`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reason: 'Corrected S1 bias', shiftBiasCorrection: { S1: 1.5 } }),
+      body: JSON.stringify({ reason: 'S2 normalisation corrected' }),
     });
-    await fetch(`${config.services.scoring}/results/publish`, {
+    const rev2Res = await fetch(`${config.services.scoring}/results/publish`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reason: 'Revision 2: S1 normalisation corrected' }),
+      body: JSON.stringify({ reason: 'Revision 2: S2 normalisation corrected' }),
     });
+    assert.equal(rev2Res.status, 200, `Corrected revision must publish: ${await rev2Res.clone().text()}`);
 
+    const rev1Ranks = await prisma.meritList.findMany({ where: { revisionNumber: 1 } });
+    const rev2Ranks = await prisma.meritList.findMany({ where: { revisionNumber: 2 } });
+    assert.equal(rev2Ranks.length, rev1Ranks.length, 'Revision 2 ranks every candidate revision 1 did');
+    const changed = rev2Ranks.filter((r) => rev1Ranks.find((o) => o.candidateId === r.candidateId)?.rank !== r.rank);
+    assert.ok(changed.length > 0, 'The S2 correction must change some ranks');
+
+    // Invariant 7: the candidate sees both revisions and the reason.
+    const mover = changed[0].candidateId;
+    await pollUntil(async () => {
+      const r = await fetch(`${config.services.readModel}/results/${mover}`, { headers: asCandidate(mover) });
+      if (r.status !== 200) return false;
+      const body = (await r.json()) as { latest: { revisionNumber: number; reason: string }; revisions: unknown[] };
+      return body.latest.revisionNumber === 2 && body.latest.reason.includes('S2 normalisation corrected') && body.revisions.length === 2;
+    }, 15000, 'candidate sees revision 2, its reason and the earlier revision');
+
+    // Keep DEPT-01 down until its revision 2 delivery has actually failed.
+    await pollUntil(async () => {
+      const d = await prisma.departmentDelivery.findFirst({ where: { departmentId: 'DEPT-01', revisionNumber: 2 } });
+      return Boolean(d && d.status === 'FAILED' && d.attempts >= 1);
+    }, 15000, 'DEPT-01 revision 2 delivery failed while the endpoint was down');
     await fetch(`${config.services.simulators}/faults`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -546,10 +709,16 @@ async function runScenarios() {
     await fetch(`${config.services.notification}/departments/retry-failed`, { method: 'POST' });
     await pollUntil(async () => {
       const d = await fetch(`${config.services.simulators}/departments/DEPT-01/received`).then(
-        (r) => r.json() as Promise<{ deliveries: any[] }>
+        (r) => r.json() as Promise<{ deliveries: Array<{ payload: { revisionNumber?: number } }> }>
       );
-      return d.deliveries.length >= 1;
-    }, 10000, 'DEPT-01 received signed webhook after recovery');
+      return d.deliveries.some((x) => x.payload?.revisionNumber === 2);
+    }, 10000, 'DEPT-01 received the signed revision 2 webhook after recovery');
+    await pollUntil(async () => {
+      const rows = await prisma.departmentDelivery.findMany({ where: { departmentId: 'DEPT-01', revisionNumber: 2 } });
+      return rows.length > 0 && rows.every((d) => d.status === 'DELIVERED');
+    }, 10000, 'DEPT-01 revision 2 delivery recorded as delivered');
+    const dept01 = await prisma.departmentDelivery.findMany({ where: { departmentId: 'DEPT-01', revisionNumber: 2 } });
+    assert.ok(dept01.every((d) => d.attempts > 1), 'DEPT-01 delivery succeeded only after retrying past the outage');
 
     const beforeRebuild = await prisma.meritList.findMany({
       select: { candidateId: true, rank: true, normalisedMarks: true },

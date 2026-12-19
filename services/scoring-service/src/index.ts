@@ -328,9 +328,13 @@ app.get('/scores/stats', async (_req, res) => {
 
 // ==================== NORMALISATION ====================
 app.post('/normalisation/run', requireRole(...OPS_ROLES), async (req, res) => {
-  const { reason = 'Standard normalisation', shiftBiasCorrection = {} } = (req.body || {}) as {
+  // injectShiftOffset is a fault-injection switch for Scenario 14: it adds an
+  // error to one shift's normalised marks, the kind of mistake found after
+  // publication. It is recorded on the run, so the wrong revision stays
+  // explainable. A normal run leaves it out and applies the brief's formula.
+  const { reason = 'Standard normalisation', injectShiftOffset = {} } = (req.body || {}) as {
     reason?: string;
-    shiftBiasCorrection?: Record<string, number>;
+    injectShiftOffset?: Record<string, number>;
   };
 
   try {
@@ -350,10 +354,9 @@ app.post('/normalisation/run', requireRole(...OPS_ROLES), async (req, res) => {
       const byShift = new Map<string, number[]>();
       const allMarks: number[] = [];
       for (const row of scores) {
-        const adjusted = row.rawMarks + (shiftBiasCorrection[row.shiftId] || 0);
         if (!byShift.has(row.shiftId)) byShift.set(row.shiftId, []);
-        byShift.get(row.shiftId)!.push(adjusted);
-        allMarks.push(adjusted);
+        byShift.get(row.shiftId)!.push(row.rawMarks);
+        allMarks.push(row.rawMarks);
       }
 
       const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
@@ -363,10 +366,11 @@ app.post('/normalisation/run', requireRole(...OPS_ROLES), async (req, res) => {
       const overallMean = mean(allMarks);
       const overallStd = std(allMarks, overallMean);
 
-      const shiftStats: Record<string, { mean: number; std: number; count: number }> = {};
+      const shiftStats: Record<string, { mean: number; std: number; count: number; injectedOffset?: number }> = {};
       for (const [shiftId, marks] of byShift.entries()) {
         const m = mean(marks);
         shiftStats[shiftId] = { mean: m, std: std(marks, m), count: marks.length };
+        if (injectShiftOffset[shiftId]) shiftStats[shiftId].injectedOffset = injectShiftOffset[shiftId];
       }
 
       const maxVer = await tx.normalisationRun.aggregate({ _max: { version: true } });
@@ -385,13 +389,13 @@ app.post('/normalisation/run', requireRole(...OPS_ROLES), async (req, res) => {
 
       for (const row of scores) {
         const st = shiftStats[row.shiftId];
-        const adjustedRaw = row.rawMarks + (shiftBiasCorrection[row.shiftId] || 0);
         let norm = overallMean;
         if (st.std > 0 && overallStd > 0) {
-          norm = ((adjustedRaw - st.mean) / st.std) * overallStd + overallMean;
+          norm = ((row.rawMarks - st.mean) / st.std) * overallStd + overallMean;
         } else if (st.std === 0) {
-          norm = overallMean + (adjustedRaw - st.mean);
+          norm = overallMean + (row.rawMarks - st.mean);
         }
+        norm += injectShiftOffset[row.shiftId] || 0;
         const rounded = Math.round(norm * 100) / 100;
         await tx.score.update({
           where: { id: row.id },

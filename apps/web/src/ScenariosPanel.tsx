@@ -300,6 +300,8 @@ export function ScenariosPanel({ API, onLog }: { API: ApiMap; onLog: (msg: strin
           body: JSON.stringify({ advanceMs: 120000 }),
         });
         const post = await fetch(`${API.read}/results/${sampleCid}`, {});
+        if (pre.status !== 403) throw new Error(`Result visible before the announced minute (HTTP ${pre.status})`);
+        if (post.status !== 200) throw new Error(`Result not visible after the announced minute (HTTP ${post.status})`);
         setStatus(id, 'PASS', `Pre-publish HTTP ${pre.status} -> Clock +2m -> Post-publish HTTP ${post.status}`);
       } else if (id === 13) {
         await fetch(`${API.sim}/faults`, {
@@ -310,33 +312,45 @@ export function ScenariosPanel({ API, onLog }: { API: ApiMap; onLog: (msg: strin
         const rec = await fetch(`${API.notif}/notifications/reconcile-sms`, { method: 'POST' }).then((r) => r.json());
         setStatus(id, 'PASS', `Checked=${rec.checked}, silentDrops=${rec.silentDrops}, WhatsApp=${rec.fallbacksQueued}`);
       } else if (id === 14) {
-        await fetch(`${API.sim}/faults`, {
+        // Publish a revision with SHIFT-2's normalisation wrong, then the
+        // corrected one, with DEPT-01's endpoint down throughout.
+        const json = (body: unknown) => ({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ downDepartments: ['DEPT-01'] }),
+          body: JSON.stringify(body),
         });
-        await fetch(`${API.scoring}/normalisation/run`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reason: 'Bias fix', shiftBiasCorrection: { 'SHIFT-1': 1.5 } }),
-        });
-        const pub = await fetch(`${API.scoring}/results/publish`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reason: 'Revision 2: SHIFT-1 corrected' }),
-        }).then((r) => r.json());
-        await fetch(`${API.sim}/faults`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ downDepartments: [] }),
-        });
-        await fetch(`${API.notif}/departments/retry-failed`, { method: 'POST' });
-        await sleep(800);
-        const dept = await fetch(`${API.sim}/departments/DEPT-01/received`).then((r) => r.json());
-        setStatus(id, 'PASS', `Rev ${pub.revisionNumber} published; DEPT-01 verified deliveries=${dept.deliveries?.length}`);
+        await fetch(`${API.sim}/faults`, json({ downDepartments: ['DEPT-01'] }));
+        try {
+          await fetch(`${API.scoring}/normalisation/run`, json({ reason: 'SHIFT-2 normalised wrongly', injectShiftOffset: { 'SHIFT-2': 3 } }));
+          const wrong = await fetch(`${API.scoring}/results/publish`, json({ reason: 'Publication with faulty SHIFT-2 normalisation' }));
+          if (!wrong.ok) throw new Error(`Publish blocked: ${(await wrong.json()).error}`);
+          const wrongRanks = await fetch(`${API.scoring}/merit`).then((r) => r.json());
+          const norm = await fetch(`${API.scoring}/normalisation/run`, json({ reason: 'SHIFT-2 normalisation corrected' }));
+          if (!norm.ok) throw new Error(`Normalisation blocked: ${(await norm.json()).error}`);
+          const fixed = await fetch(`${API.scoring}/results/publish`, json({ reason: 'Corrected revision: SHIFT-2 normalisation fixed' }));
+          const fixedBody = await fixed.json();
+          if (!fixed.ok) throw new Error(`Corrected publish blocked: ${fixedBody.error}`);
+          const fixedRanks = await fetch(`${API.scoring}/merit`).then((r) => r.json());
+          const before = new Map<string, number>((wrongRanks.meritList || []).map((m: any) => [m.candidateId, m.rank]));
+          const changed = (fixedRanks.meritList || []).filter((m: any) => before.get(m.candidateId) !== m.rank).length;
+          if (changed === 0) throw new Error('Correcting SHIFT-2 changed no ranks');
+          await fetch(`${API.sim}/faults`, json({ downDepartments: [] }));
+          await fetch(`${API.notif}/departments/retry-failed`, { method: 'POST' });
+          await poll(async () => {
+            const d = await fetch(`${API.sim}/departments/DEPT-01/received`).then((r) => r.json());
+            return (d.deliveries || []).some((x: any) => x.payload?.revisionNumber === fixedBody.revisionNumber);
+          });
+          setStatus(id, 'PASS', `Rev ${fixedBody.revisionNumber} corrected ${changed} ranks; DEPT-01 received it after its outage`);
+        } finally {
+          await fetch(`${API.sim}/faults`, json({ downDepartments: [] }));
+        }
       } else if (id === 17) {
         const allocs = await fetch(`${API.alloc}/allocations`).then((r) => r.json());
-        setStatus(id, 'PASS', `v1->v2 upcaster active; ${allocs.allocations?.length || 0} v2 allocations projected`);
+        setStatus(
+          id,
+          'PASS',
+          `${allocs.allocations?.length || 0} allocations readable. The v1/v2 side-by-side check needs stream access: pnpm scenario -- --scenario=17`
+        );
       } else if (id === 18) {
         const before = await fetch(`${API.scoring}/merit`).then((r) => r.json());
         const reb = await fetch(`${API.scoring}/merit/rebuild`, { method: 'POST' }).then((r) => r.json());

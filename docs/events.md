@@ -33,7 +33,7 @@ All domain events are persisted in the producer's `outbox_events` table inside t
 | `AdmitCardInvalidated` | v1 | `allocation-service` | `read-model-service` | `candidateId`, `qrToken`, `version`, `reason` |
 | `AdmitCardGenerated` | v1 | `admit-card-worker` | `read-model-service` | `candidateId`, `qrToken`, `pdfS3Key`, `version` |
 | `CentreCancelledReallocated` | v1 | `allocation-service` | `notification-service` | `candidateId`, `oldCentreId`, `newCentreId`, `newSeatNumber`, `version` |
-| `CorruptSheetDetected` | v1 | `scoring-worker` | (alerts/outbox) | `sheetId`, `candidateId`, `shiftId`, `reason` |
+| `CorruptSheetDetected` | v1 | `scoring-worker` | `notification-service` (raises an operations alert, `GET /alerts`) | `sheetId`, `candidateId`, `shiftId`, `reason` |
 | `AbsentSheetFlagged` | v1 | `scoring-service` | (audit/outbox) | `candidateId`, `shiftId`, `sheetId` |
 | `ResultPublished` | v1 / v2 | `scoring-service` | `notification-service`, `read-model-service` | `candidateId`, `revisionNumber`, `rawMarks`, `normalisedMarks`, `rank`, `publishAt`, `revisionReason` |
 | `DepartmentSelectionUpdated` | v1 | `scoring-service` | `notification-service` | `departmentId`, `revisionNumber`, `reason`, `selectedCandidates` |

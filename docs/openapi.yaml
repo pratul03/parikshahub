@@ -186,9 +186,41 @@ paths:
   /normalisation/run:
     post:
       summary: Run shift normalisation (versioned)
+      description: |
+        Applies the brief's formula to every score and records the run. Returns 409 while
+        sheets are pending or in review. injectShiftOffset is a fault-injection switch for
+        Scenario 14: it adds an error to a shift's normalised marks and is recorded on the run.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+                injectShiftOffset:
+                  type: object
+                  additionalProperties: { type: number }
+                  example: { SHIFT-2: 3 }
       responses:
         '200':
           description: Normalisation completed
+  /alerts:
+    get:
+      summary: Open operations alerts, such as corrupt answer sheets (staff only)
+      responses:
+        '200':
+          description: Alerts with sheet, shift and message
+  /alerts/{id}/acknowledge:
+    post:
+      summary: Acknowledge an operations alert (controller or admin)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Whether an open alert was acknowledged
   /results/publish:
     post:
       summary: Gate-checked result publication (409 if pending/review sheets remain)

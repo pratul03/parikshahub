@@ -82,17 +82,19 @@ flowchart LR
 | 9 | Objections & idempotent refunds | **PASS** | `pnpm scenario -- --scenario=9` |
 | 10 | Revised key (multi-answer + dropped Q) | **PASS** | `pnpm scenario -- --scenario=10` |
 | 11 | Scoring worker crash mid-rescoring | **PASS** | `pnpm scenario -- --scenario=11` (SIGKILLs live worker) |
-| 12 | Atomic publication gate + read isolation | **PASS** | `pnpm scenario -- --scenario=12` |
+| 12 | Atomic publication gate + read isolation | **PARTIAL** | `pnpm scenario -- --scenario=12` checks 403 before and 200 after the minute and that no SMS or webhook leaks early. It does not stop the scoring services during lookups. |
 | 13 | 100/s SMS + 2% silent drop -> WhatsApp | **PASS** | `pnpm scenario -- --scenario=13` |
-| 14 | Post-pub normalisation fix + down dept | **PASS** | `pnpm scenario -- --scenario=14` |
-| 15 | Late out-of-order attendance flags absent | **PASS** | `pnpm scenario -- --scenario=15` |
-| 16 | Corrupt sheet poison-pill isolation | **PASS** | `pnpm scenario -- --scenario=16` |
+| 14 | Post-pub normalisation fix + down dept | **PASS** | `pnpm scenario -- --scenario=14`: revision 1 with S2 normalised wrongly, revision 2 corrected; ranks change, candidate sees both with the reason, DEPT-01 gets it after its outage |
+| 15 | Late out-of-order attendance flags absent | **PARTIAL** | Late attendance flags the sheet and it is never scored. Out-of-order attendance records are not handled (last write wins). |
+| 16 | Corrupt sheet poison-pill isolation | **PASS** | `pnpm scenario -- --scenario=16`: set aside without blocking others; one operations alert at `GET /alerts` |
 | 17 | Event versioning v1 & v2 side-by-side | **PASS** | `pnpm scenario -- --scenario=17` + unit test |
 | 18 | Delete & rebuild merit list from history | **PASS** | `pnpm scenario -- --scenario=18` |
 
 ## 7. Known Bugs & Limitations
 - **Demo staff accounts**: Staff log in with shared demo passwords (`DEMO_USERS`) published in the README so reviewers can use every role; a real board would use SSO. Candidates log in with roll number + date of birth, rate-limited per account. Tokens are stateless, so signing out does not revoke a token before its 12 h expiry.
 - **Object store access check**: The built-in S3 store accepts a request whose SigV4 credential names its access key; it does not recompute the signature. It is also unreachable from the public proxy.
+- **Out-of-order attendance**: Attendance records are applied as they arrive, so an older record that arrives after a newer one wins. A fix would keep `recordedAt` and ignore records older than the stored one.
+- **Scale of automated runs**: The scenario runner uses 40 candidates and 4 centres; 9-lakh behaviour is argued in `docs/operations.md`, not demonstrated.
 - **PDF generation**: Admit card PDFs are lightweight structured PDF/text payloads stored in S3 rather than rendered with a headless browser or heavy PDF library.
 - **Single-node Redis/Postgres**: Local tests run against a single Postgres and Redis instance; full 9-lakh scale requires connection pooling (PgBouncer) and read replicas as detailed in `docs/operations.md`.
 

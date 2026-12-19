@@ -25,6 +25,8 @@ import {
 } from '@parikshahub/shared';
 
 const SERVICE_NAME = 'notification-service';
+/** Staff-facing alert, stored with notifications but never sent to a vendor. */
+const OPS_ALERT = 'OPS_ALERT';
 const PORT = Number(process.env.PORT || 4004);
 const logger = createLogger(SERVICE_NAME);
 const prisma = getPrisma();
@@ -49,10 +51,30 @@ app.get('/notifications', async (req, res) => {
   // A candidate sees only their own notifications, whatever they ask for.
   const candidateId = isStaff ? (req.query.candidateId as string | undefined) : req.auth.sub;
   if (!isStaff && req.auth.role !== 'candidate') return res.status(403).json({ error: 'Forbidden' });
+  // Operations alerts are for staff, not the candidate they concern.
+  const channel = isStaff ? undefined : { not: OPS_ALERT };
   const notifications = candidateId
-    ? await prisma.notification.findMany({ where: { candidateId }, orderBy: { createdAt: 'desc' } })
+    ? await prisma.notification.findMany({ where: { candidateId, channel }, orderBy: { createdAt: 'desc' } })
     : await prisma.notification.findMany({ orderBy: { createdAt: 'desc' }, take: 200 });
   res.json({ notifications });
+});
+
+/** Open operations alerts (corrupt sheets), for the scanning desk. */
+app.get('/alerts', requireRole(...STAFF_ROLES), async (_req, res) => {
+  const alerts = await prisma.notification.findMany({
+    where: { channel: OPS_ALERT, status: 'OPEN' },
+    orderBy: { createdAt: 'desc' },
+    take: 500,
+  });
+  res.json({ alerts });
+});
+
+app.post('/alerts/:id/acknowledge', requireRole(...OPS_ROLES), async (req, res) => {
+  const updated = await prisma.notification.updateMany({
+    where: { id: String(req.params.id), channel: OPS_ALERT, status: 'OPEN' },
+    data: { status: 'ACKNOWLEDGED', updatedAt: new Date() },
+  });
+  res.json({ acknowledged: updated.count === 1 });
 });
 
 app.get('/departments/deliveries', requireRole(...STAFF_ROLES), async (_req, res) => {
@@ -172,6 +194,29 @@ async function handleDomainEvent(envelope: EventEnvelope) {
         update: { phone: p.phone, email: p.email, name: p.name },
         create: { candidateId: p.candidateId, name: p.name, email: p.email, phone: p.phone },
       });
+    } else if (envelope.eventType === 'CorruptSheetDetected') {
+      // Scenario 16: someone is told. An operations alert for the scanning
+      // desk, kept until a person acknowledges it; one per sheet however often
+      // the event is redelivered (unique candidate + event key + channel).
+      const p = envelope.payload as { sheetId: string; candidateId: string; shiftId: string; reason: string };
+      await tx.notification.createMany({
+        data: [
+          {
+            id: randomUUID(),
+            candidateId: p.candidateId,
+            eventKey: `CORRUPT_SHEET_${p.sheetId}`,
+            channel: OPS_ALERT,
+            status: 'OPEN',
+            payload: {
+              message: `Answer sheet ${p.sheetId} (shift ${p.shiftId}) could not be read: ${p.reason}. Request a rescan from the hub.`,
+              sheetId: p.sheetId,
+              shiftId: p.shiftId,
+            } as Prisma.InputJsonValue,
+          },
+        ],
+        skipDuplicates: true,
+      });
+      logger.warn('Corrupt answer sheet: operations alert raised', { sheetId: p.sheetId });
     } else if (envelope.eventType === 'CentreCancelledReallocated') {
       const p = envelope.payload as {
         candidateId: string;
@@ -467,7 +512,13 @@ async function start() {
     consumerName: `notif-${process.pid}`,
     serviceName: SERVICE_NAME,
     shouldHandle: (t) =>
-      ['CandidateRegistered', 'CentreCancelledReallocated', 'ResultPublished', 'DepartmentSelectionUpdated'].includes(t),
+      [
+        'CandidateRegistered',
+        'CentreCancelledReallocated',
+        'ResultPublished',
+        'DepartmentSelectionUpdated',
+        'CorruptSheetDetected',
+      ].includes(t),
     handler: handleDomainEvent,
   });
 
