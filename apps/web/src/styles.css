@@ -33,7 +33,89 @@ body {
   background: #0f172a;
   color: #fff;
   padding: 14px 24px;
-  border-bottom: 1px solid #1e293b;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.topbar-controller {
+  background: linear-gradient(90deg, #0f172a, #1e293b);
+}
+
+.topbar-admin {
+  background: linear-gradient(90deg, #064e3b, #065f46);
+}
+
+.topbar-helpdesk {
+  background: linear-gradient(90deg, #312e81, #3730a3);
+}
+
+.topbar-candidate {
+  background: linear-gradient(90deg, #1e3a8a, #1d4ed8);
+}
+
+.role-pill {
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  color: #fff;
+}
+
+.hero-banner {
+  background: linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%);
+  border: 1px solid #bfdbfe;
+  border-radius: var(--radius);
+  padding: 20px 22px;
+  margin-bottom: 18px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.hero-banner-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  color: #1e3a8a;
+}
+
+.hero-banner-sub {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: #1e40af;
+}
+
+.topbar-admin-accent .tab-btn.active {
+  background: #059669;
+  border-color: #059669;
+  box-shadow: 0 2px 6px rgba(5, 150, 105, 0.25);
+}
+
+.topbar-helpdesk-accent .tab-btn.active {
+  background: #4f46e5;
+  border-color: #4f46e5;
+  box-shadow: 0 2px 6px rgba(79, 70, 229, 0.25);
+}
+
+.topbar-candidate-accent .tab-btn.active {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  box-shadow: 0 2px 6px rgba(29, 78, 216, 0.25);
+}
+
+.info-banner {
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 16px;
+  font-size: 13px;
+  color: var(--text-muted);
+  margin-bottom: 18px;
 }
 
 .topbar-inner {

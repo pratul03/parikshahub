@@ -9,6 +9,7 @@ import {
   insertOutboxEvent,
   startOutboxRelay,
   putObject,
+  getObjectBuffer,
   ensureBucket,
   getVirtualNow,
   setVirtualNow,
@@ -233,16 +234,47 @@ app.get('/candidates/:id', requireCandidateAccess('id'), async (req, res) => {
   res.json(candidate);
 });
 
+app.get('/candidates/:id/photo', requireCandidateAccess('id'), async (req, res) => {
+  try {
+    const candidate = await prisma.candidate.findUnique({
+      where: { id: req.params.id },
+      select: { photoKey: true },
+    });
+    if (!candidate || !candidate.photoKey) {
+      return res.status(404).json({ error: 'Photo not found' });
+    }
+    const buf = await getObjectBuffer(candidate.photoKey);
+    const isJpeg = buf.length > 2 && buf[0] === 0xff && buf[1] === 0xd8;
+    const isPng = buf.length > 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+    const isWebp = buf.length > 12 && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+    if (!isJpeg && !isPng && !isWebp) {
+      // Seeded/test placeholder text bytes — let UI show clean initials avatar
+      return res.status(404).json({ error: 'Placeholder photo only' });
+    }
+    res.setHeader('Content-Type', isJpeg ? 'image/jpeg' : isWebp ? 'image/webp' : 'image/png');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(buf);
+  } catch {
+    res.status(404).json({ error: 'Photo not found' });
+  }
+});
+
 app.put('/candidates/:id/photo', requireCandidateAccess('id'), async (req, res) => {
   const { photoData = `updated-photo-${Date.now()}` } = req.body;
   try {
+    const dataUrlMatch =
+      typeof photoData === 'string' ? photoData.match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,(.+)$/) : null;
+    const contentType = dataUrlMatch ? dataUrlMatch[1].replace('image/jpg', 'image/jpeg') : 'image/png';
+    const ext = contentType === 'image/jpeg' ? 'jpg' : contentType === 'image/webp' ? 'webp' : 'png';
+    const photoBuffer = dataUrlMatch ? Buffer.from(dataUrlMatch[2], 'base64') : Buffer.from(String(photoData), 'utf-8');
+
     const updated = await prisma.$transaction(async (tx) => {
       const cur = await tx.candidate.findUnique({ where: { id: req.params.id } });
       if (!cur) return null;
 
       const nextVersion = cur.photoVersion + 1;
-      const photoKey = `photos/${req.params.id}-v${nextVersion}.png`;
-      await putObject(photoKey, Buffer.from(photoData, 'utf-8'), 'image/png');
+      const photoKey = `photos/${req.params.id}-v${nextVersion}.${ext}`;
+      await putObject(photoKey, photoBuffer, contentType);
 
       const upd = await tx.candidate.update({
         where: { id: req.params.id },

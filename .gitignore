@@ -7,5 +7,7 @@ dist/
 coverage/
 scratch/
 .local-s3/
+*.mp4
+*.m4a
 *.pdf
 !docs/*.pdf

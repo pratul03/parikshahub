@@ -51,24 +51,31 @@ app.get('/health', (_req, res) => {
 // ==================== RESUMABLE SCAN BATCH UPLOAD (Scenario 7) ====================
 app.post('/scans/batches/init', requireRole(...OPS_ROLES, 'hub'), async (req, res) => {
   const { hubId, batchChecksum, totalSheets } = req.body as {
-    hubId: string;
-    batchChecksum: string;
-    totalSheets: number;
+    hubId?: string;
+    batchChecksum?: string;
+    totalSheets?: number;
   };
-  const existing = await prisma.scanBatch.findUnique({ where: { batchChecksum } });
-  if (existing) {
-    return res.json({ ...existing, deduplicated: true });
+  if (!hubId || !batchChecksum) {
+    return res.status(400).json({ error: 'hubId and batchChecksum are required' });
   }
-  const created = await prisma.scanBatch.create({
-    data: {
-      id: randomUUID(),
-      hubId,
-      batchChecksum,
-      totalSheets,
-      uploadedChunks: [],
-    },
-  });
-  res.status(201).json({ ...created, deduplicated: false });
+  try {
+    const existing = await prisma.scanBatch.findUnique({ where: { batchChecksum } });
+    if (existing) {
+      return res.json({ ...existing, deduplicated: true });
+    }
+    const created = await prisma.scanBatch.create({
+      data: {
+        id: randomUUID(),
+        hubId,
+        batchChecksum,
+        totalSheets: Number(totalSheets || 0),
+        uploadedChunks: [],
+      },
+    });
+    res.status(201).json({ ...created, deduplicated: false });
+  } catch (err: unknown) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
 });
 
 app.post('/scans/batches/:batchId/chunk', requireRole(...OPS_ROLES, 'hub'), async (req, res) => {
