@@ -286,7 +286,7 @@ app.post('/payments/callback', async (req, res) => {
     await client.query(
       `UPDATE app_svc.payments
        SET status = $1, gateway_txn_id = COALESCE(gateway_txn_id, $2), updated_at = NOW()
-       WHERE id = $3`,
+       WHERE id = $3 AND status != 'SUCCESS'`,
       [status, gatewayTxnId, paymentId]
     );
 
