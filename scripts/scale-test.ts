@@ -61,7 +61,29 @@ async function main() {
   const tSeed0 = performance.now();
   const chunkSize = 500;
   for (let i = 0; i < rows.length; i += chunkSize) {
-    await prisma.eligibleCandidate.createMany({ data: rows.slice(i, i + chunkSize) });
+    const slice = rows.slice(i, i + chunkSize);
+    await prisma.eligibleCandidate.createMany({ data: slice });
+    await prisma.candidate.createMany({
+      data: slice.map((r, idx) => ({
+        id: r.candidateId,
+        rollNumber: r.rollNumber,
+        name: r.name,
+        email: `scale-${i + idx + 1}-${SEED}@example.com`,
+        phone: `97${String(i + idx + 1).padStart(8, '0')}`,
+        dob: new Date('1996-06-15'),
+        photoKey: r.photoKey,
+        photoVersion: r.photoVersion,
+        prefDistrict1: r.prefDistrict1,
+        prefDistrict2: r.prefDistrict2,
+        prefDistrict3: r.prefDistrict3,
+        needsGroundFloor: r.needsGroundFloor,
+        needsScribe: r.needsScribe,
+        feeWaiver: true,
+        feeStatus: 'WAIVED',
+        appliedAt: r.appliedAt,
+      })),
+      skipDuplicates: true,
+    });
   }
   const seedMs = Math.round(performance.now() - tSeed0);
   const gfNeeded = rows.filter((r) => r.needsGroundFloor).length;

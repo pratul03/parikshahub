@@ -62,6 +62,7 @@ function Console({ session, onLogout }: { session: Session; onLogout: () => void
   const [tab, setTab] = useState<Tab>(allowedTabs[0]);
   const [virtualNow, setVirtualNow] = useState<string>('');
   const [candidates, setCandidates] = useState<any[]>([]);
+  const [totalCandidates, setTotalCandidates] = useState<number>(0);
   const [selectedCandidateId, setSelectedCandidateId] = useState<string>('');
   const [centres, setCentres] = useState<any[]>([]);
   const [reviewItems, setReviewItems] = useState<any[]>([]);
@@ -93,6 +94,7 @@ function Console({ session, onLogout }: { session: Session; onLogout: () => void
       setVirtualNow(clk.virtualNow || '');
       const list = cands.candidates || [];
       setCandidates(list);
+      setTotalCandidates(typeof cands.total === 'number' ? cands.total : list.length);
       if (!selectedCandidateId && list.length > 0) setSelectedCandidateId(list[0].id);
       setCentres(ctrs.centres || []);
       setReviewItems(rq.items || []);
@@ -175,7 +177,7 @@ function Console({ session, onLogout }: { session: Session; onLogout: () => void
         <div className="stats-row">
           <div className="stat-card">
             <div className="stat-label">Registered Candidates</div>
-            <div className="stat-value">{candidates.length}</div>
+            <div className="stat-value">{totalCandidates.toLocaleString()}</div>
           </div>
           <div className="stat-card">
             <div className="stat-label">Active Exam Centres</div>

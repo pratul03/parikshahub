@@ -216,12 +216,15 @@ app.post('/candidates', async (req, res) => {
 app.get('/candidates', requireRole(...STAFF_ROLES), async (req, res) => {
   const limit = Math.min(Number(req.query.limit || 50), 500);
   const offset = Number(req.query.offset || 0);
-  const candidates = await prisma.candidate.findMany({
-    orderBy: { appliedAt: 'asc' },
-    take: limit,
-    skip: offset,
-  });
-  res.json({ candidates, count: candidates.length });
+  const [candidates, total] = await Promise.all([
+    prisma.candidate.findMany({
+      orderBy: { appliedAt: 'asc' },
+      take: limit,
+      skip: offset,
+    }),
+    prisma.candidate.count(),
+  ]);
+  res.json({ candidates, count: candidates.length, total });
 });
 
 app.get('/candidates/:id', requireCandidateAccess('id'), async (req, res) => {
