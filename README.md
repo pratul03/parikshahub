@@ -75,7 +75,7 @@ Any seeded candidate can sign in with their roll number and date of birth (a hel
 
 ## Links
 - **GitHub Repository**: https://github.com/pratul03/parikshahub
-- **Walkthrough Video**: `<Add Google Drive / Loom link before submission>`
+- **Walkthrough Video**: https://drive.google.com/file/d/1FhsYU7r8Vw0_-MBvbTF7srepIBeuzFvU/view?usp=drivesdk
 - **Live deployment**: Not deployed (runs locally via `docker compose up --build` or `pnpm dev:local`).
 
 ## Documentation Index
