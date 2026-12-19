@@ -14,6 +14,7 @@ import {
   createManagedWorker,
   enqueueJob,
   signHmac,
+  getVirtualNow,
   QUEUES,
   type EventEnvelope,
 } from '@parikshahub/shared';
@@ -49,9 +50,18 @@ app.get('/departments/deliveries', async (_req, res) => {
   res.json({ deliveries });
 });
 
-app.post('/notifications/reconcile-sms', async (_req, res) => {
+/**
+ * Scenario 13: the SMS vendor accepts everything and silently drops ~2%.
+ * Ask the vendor for the delivery status of every SENT SMS; anything DROPPED is
+ * marked FAILED_SILENT and a WhatsApp notification is scheduled for the same
+ * eventKey. UNIQUE(candidate_id, event_key, channel) means a candidate can never
+ * get two WhatsApp messages for the same result, however often this runs.
+ */
+async function reconcileSms(limit = 500): Promise<{ checked: number; silentDrops: number; fallbacksQueued: number }> {
   const sentRows = await prisma.notification.findMany({
     where: { channel: 'SMS', status: 'SENT' },
+    orderBy: { updatedAt: 'asc' },
+    take: limit,
   });
 
   let silentDrops = 0;
@@ -59,8 +69,8 @@ app.post('/notifications/reconcile-sms', async (_req, res) => {
 
   for (const row of sentRows) {
     if (!row.vendorMsgId) continue;
-    const statusRes = await fetch(`${config.services.simulators}/sms/status/${row.vendorMsgId}`);
-    if (!statusRes.ok) continue;
+    const statusRes = await fetch(`${config.services.simulators}/sms/status/${row.vendorMsgId}`).catch(() => null);
+    if (!statusRes || !statusRes.ok) continue;
     const statusData = (await statusRes.json()) as { status: 'DELIVERED' | 'DROPPED' | 'PENDING' };
     if (statusData.status === 'DELIVERED') {
       await prisma.notification.update({
@@ -69,83 +79,76 @@ app.post('/notifications/reconcile-sms', async (_req, res) => {
       });
     } else if (statusData.status === 'DROPPED') {
       silentDrops++;
-      await prisma.notification.update({
-        where: { id: row.id },
-        data: { status: 'FAILED_SILENT', updatedAt: new Date() },
+      const created = await prisma.$transaction(async (tx) => {
+        await tx.notification.update({
+          where: { id: row.id },
+          data: { status: 'FAILED_SILENT', updatedAt: new Date() },
+        });
+        const ins = await tx.notification.createMany({
+          data: [
+            {
+              id: randomUUID(),
+              candidateId: row.candidateId,
+              eventKey: row.eventKey,
+              channel: 'WHATSAPP',
+              status: 'SCHEDULED',
+              sendAfter: null,
+              payload: row.payload as Prisma.InputJsonValue,
+            },
+          ],
+          skipDuplicates: true,
+        });
+        return ins.count;
       });
-      const notifId = randomUUID();
-      const ins = await prisma.notification.createMany({
-        data: [
-          {
-            id: notifId,
-            candidateId: row.candidateId,
-            eventKey: row.eventKey,
-            channel: 'WHATSAPP',
-            status: 'QUEUED',
-            payload: row.payload as Prisma.InputJsonValue,
-          },
-        ],
-        skipDuplicates: true,
-      });
-      if (ins.count > 0) {
-        await enqueueJob(
-          whatsappQueue,
-          'send-whatsapp',
-          {
-            notificationId: notifId,
-            candidateId: row.candidateId,
-            eventKey: row.eventKey,
-            payload: row.payload as Record<string, unknown>,
-          },
-          { jobId: `wa-${row.candidateId}-${row.eventKey}` }
-        );
-        fallbacksQueued++;
-      }
+      fallbacksQueued += created;
     }
   }
+  return { checked: sentRows.length, silentDrops, fallbacksQueued };
+}
 
-  res.json({ ok: true, checked: sentRows.length, silentDrops, fallbacksQueued });
+app.post('/notifications/reconcile-sms', async (_req, res) => {
+  const result = await reconcileSms(5000);
+  await dispatchDueNotifications();
+  res.json({ ok: true, ...result });
 });
 
+/** Operator shortcut: retry every undelivered department webhook now instead of waiting for its back-off. */
 app.post('/departments/retry-failed', async (_req, res) => {
-  const failed = await prisma.departmentDelivery.findMany({
-    where: { status: { not: 'DELIVERED' } },
+  const reset = await prisma.departmentDelivery.updateMany({
+    where: { status: 'FAILED' },
+    data: { nextAttemptAt: null, updatedAt: new Date() },
   });
-
-  for (const d of failed) {
-    await enqueueJob(deptWebhookQueue, 'deliver-dept-webhook', {
-      deliveryId: d.id,
-      departmentId: d.departmentId,
-      payload: d.payload as Record<string, unknown>,
-      signature: d.signature,
-    });
-  }
-  res.json({ ok: true, requeued: failed.length });
+  await dispatchDueDepartmentDeliveries();
+  res.json({ ok: true, requeued: reset.count });
 });
 
-async function enqueueSmsForCandidate(candidateId: string, eventKey: string, payload: Record<string, unknown>) {
-  const notifId = randomUUID();
-  const ins = await prisma.notification.createMany({
+/**
+ * Records an SMS notification in the same transaction as the processed-event
+ * marker. Nothing is sent here: the dispatcher picks it up once sendAfter has
+ * passed on the virtual clock. So a crash can't lose it (no gap between
+ * commit and enqueue) and a result can't reach a phone before publishAt.
+ */
+async function scheduleSms(
+  tx: Prisma.TransactionClient,
+  candidateId: string,
+  eventKey: string,
+  payload: Record<string, unknown>,
+  sendAfter: Date | null
+) {
+  await tx.notification.createMany({
     data: [
       {
-        id: notifId,
+        id: randomUUID(),
         candidateId,
         eventKey,
         channel: 'SMS',
-        status: 'QUEUED',
+        status: 'SCHEDULED',
+        sendAfter,
         payload: payload as Prisma.InputJsonValue,
       },
     ],
     skipDuplicates: true,
   });
-  if (ins.count > 0) {
-    await enqueueJob(
-      smsQueue,
-      'send-sms',
-      { notificationId: notifId, candidateId, eventKey, payload },
-      { jobId: `sms-${candidateId}-${eventKey}` }
-    );
-  }
 }
 
 async function handleDomainEvent(envelope: EventEnvelope) {
@@ -165,9 +168,15 @@ async function handleDomainEvent(envelope: EventEnvelope) {
         newSeatNumber: number;
         version: number;
       };
-      await enqueueSmsForCandidate(p.candidateId, `CENTRE_REALLOC_V${p.version}`, {
-        message: `Centre ${p.oldCentreId} cancelled. New centre: ${p.newCentreId}, Seat: ${p.newSeatNumber}. Download updated admit card.`,
-      });
+      await scheduleSms(
+        tx,
+        p.candidateId,
+        `CENTRE_REALLOC_V${p.version}`,
+        {
+          message: `Centre ${p.oldCentreId} cancelled. New centre: ${p.newCentreId}, Seat: ${p.newSeatNumber}. Download updated admit card.`,
+        },
+        null
+      );
     } else if (envelope.eventType === 'ResultPublished') {
       const p = envelope.payload as {
         candidateId: string;
@@ -175,15 +184,24 @@ async function handleDomainEvent(envelope: EventEnvelope) {
         normalisedMarks: number;
         rank: number;
         selectionStatus: string;
+        publishAt?: string;
       };
-      await enqueueSmsForCandidate(p.candidateId, `RESULT_REV_${p.revisionNumber}`, {
-        message: `ParikshaHub Result Rev ${p.revisionNumber}: Marks ${p.normalisedMarks}, Rank ${p.rank}, Status: ${p.selectionStatus}`,
-      });
+      // Invariant 6: held until the announced minute, not sent on consumption.
+      await scheduleSms(
+        tx,
+        p.candidateId,
+        `RESULT_REV_${p.revisionNumber}`,
+        {
+          message: `ParikshaHub Result Rev ${p.revisionNumber}: Marks ${p.normalisedMarks}, Rank ${p.rank}, Status: ${p.selectionStatus}`,
+        },
+        p.publishAt ? new Date(p.publishAt) : null
+      );
     } else if (envelope.eventType === 'DepartmentSelectionUpdated') {
       const p = envelope.payload as {
         departmentId: string;
         revisionNumber: number;
         reason: string;
+        publishAt?: string;
         selectedCandidates: Array<{ candidateId: string; rank: number; postName: string }>;
       };
       const webhookUrl = `${config.services.simulators}/departments/${p.departmentId}/webhook`;
@@ -194,29 +212,21 @@ async function handleDomainEvent(envelope: EventEnvelope) {
       });
       const bodyStr = JSON.stringify(p);
       const signature = signHmac(bodyStr);
-      const deliveryId = randomUUID();
-      const ins = await tx.departmentDelivery.createMany({
+      await tx.departmentDelivery.createMany({
         data: [
           {
-            id: deliveryId,
+            id: randomUUID(),
             departmentId: p.departmentId,
             revisionNumber: p.revisionNumber,
             eventId: envelope.eventId,
             payload: p as Prisma.InputJsonValue,
             signature,
-            status: 'PENDING',
+            status: 'SCHEDULED',
+            sendAfter: p.publishAt ? new Date(p.publishAt) : null,
           },
         ],
         skipDuplicates: true,
       });
-      if (ins.count > 0) {
-        await enqueueJob(deptWebhookQueue, 'deliver-dept-webhook', {
-          deliveryId,
-          departmentId: p.departmentId,
-          payload: p,
-          signature,
-        });
-      }
     }
   });
 }
@@ -232,17 +242,21 @@ function startWorkers() {
     SERVICE_NAME,
     async (job) => {
       const { notificationId, candidateId, payload } = job.data;
+      const row = await prisma.notification.findUnique({ where: { id: notificationId } });
+      if (!row || row.status !== 'QUEUED') return { skipped: true, status: row?.status };
       const contact = await prisma.candidateContact.findUnique({ where: { candidateId } });
       const phone = contact?.phone || '9999999999';
+      // clientRef = notificationId: if we crash after the vendor accepted but
+      // before we record SENT, the retry is deduplicated by the vendor.
       const res = await fetch(`${config.services.simulators}/sms/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone, message: payload.message }),
+        body: JSON.stringify({ phone, message: payload.message, clientRef: notificationId }),
       });
       if (!res.ok) throw new Error(`SMS vendor error: ${res.status}`);
       const data = (await res.json()) as { msgId: string };
-      await prisma.notification.update({
-        where: { id: notificationId },
+      await prisma.notification.updateMany({
+        where: { id: notificationId, status: 'QUEUED' },
         data: { status: 'SENT', vendorMsgId: data.msgId, updatedAt: new Date() },
       });
       return data;
@@ -260,17 +274,19 @@ function startWorkers() {
     SERVICE_NAME,
     async (job) => {
       const { notificationId, candidateId, payload } = job.data;
+      const row = await prisma.notification.findUnique({ where: { id: notificationId } });
+      if (!row || row.status !== 'QUEUED') return { skipped: true, status: row?.status };
       const contact = await prisma.candidateContact.findUnique({ where: { candidateId } });
       const phone = contact?.phone || '9999999999';
       const res = await fetch(`${config.services.simulators}/whatsapp/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone, message: payload.message }),
+        body: JSON.stringify({ phone, message: payload.message, clientRef: notificationId }),
       });
       if (!res.ok) throw new Error(`WhatsApp vendor error: ${res.status}`);
       const data = (await res.json()) as { msgId: string };
-      await prisma.notification.update({
-        where: { id: notificationId },
+      await prisma.notification.updateMany({
+        where: { id: notificationId, status: 'QUEUED' },
         data: { status: 'DELIVERED', vendorMsgId: data.msgId, updatedAt: new Date() },
       });
       return data;
@@ -288,35 +304,49 @@ function startWorkers() {
     SERVICE_NAME,
     async (job) => {
       const { deliveryId, departmentId, payload, signature } = job.data;
+      const delivery = await prisma.departmentDelivery.findUnique({ where: { id: deliveryId } });
+      if (!delivery || delivery.status !== 'QUEUED') return { skipped: true, status: delivery?.status };
       const dept = await prisma.department.findUnique({ where: { id: departmentId } });
       const url = dept?.webhookUrl || `${config.services.simulators}/departments/${departmentId}/webhook`;
 
-      await prisma.departmentDelivery.update({
-        where: { id: deliveryId },
-        data: { attempts: { increment: 1 } },
-      });
+      const attempts = delivery.attempts + 1;
+      let errorText: string | null = null;
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-ParikshaHub-Signature': `sha256=${signature}`,
+            'X-ParikshaHub-Delivery-Id': deliveryId,
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!res.ok) errorText = `HTTP ${res.status}: ${await res.text()}`;
+      } catch (err) {
+        errorText = err instanceof Error ? err.message : String(err);
+      }
 
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-ParikshaHub-Signature': `sha256=${signature}`,
-        },
-        body: JSON.stringify(payload),
-      });
-
-      if (!res.ok) {
-        const errText = await res.text();
+      if (errorText) {
+        // Retry on a capped exponential schedule (5s, 10s, ... up to 10 min) for
+        // as long as it takes: a department that is down for a day still gets it.
+        const delayMs = Math.min(5_000 * 2 ** Math.min(attempts - 1, 7), 10 * 60_000);
         await prisma.departmentDelivery.update({
           where: { id: deliveryId },
-          data: { status: 'FAILED', lastError: `HTTP ${res.status}: ${errText}` },
+          data: {
+            status: 'FAILED',
+            attempts,
+            lastError: errorText,
+            nextAttemptAt: new Date(Date.now() + delayMs),
+            updatedAt: new Date(),
+          },
         });
-        throw new Error(`Department webhook ${departmentId} failed: ${res.status}`);
+        return { delivered: false, attempts, retryInMs: delayMs };
       }
 
       await prisma.departmentDelivery.update({
         where: { id: deliveryId },
-        data: { status: 'DELIVERED', deliveredAt: new Date(), lastError: null },
+        data: { status: 'DELIVERED', attempts, deliveredAt: new Date(), lastError: null, updatedAt: new Date() },
       });
       return { delivered: true };
     },
@@ -324,9 +354,102 @@ function startWorkers() {
   );
 }
 
+const STALE_QUEUED_MS = 60_000;
+
+/**
+ * Moves due notifications SCHEDULED -> QUEUED and enqueues them. Claiming with
+ * FOR UPDATE SKIP LOCKED lets several notification-service replicas run this
+ * without double-claiming. QUEUED rows whose job vanished (crash between claim
+ * and enqueue, or a job that ended in the DLQ) are re-enqueued; the workers
+ * check status first and the vendor dedupes on clientRef, so a re-enqueue
+ * never produces a second message on the same channel.
+ */
+async function dispatchDueNotifications(batch = 1000): Promise<number> {
+  const now = await getVirtualNow();
+  const staleBefore = new Date(Date.now() - STALE_QUEUED_MS);
+  const wallNow = new Date();
+  const claimed = await prisma.$queryRaw<
+    Array<{ id: string; candidate_id: string; event_key: string; channel: string; payload: Record<string, unknown> }>
+  >`
+    UPDATE notif_svc.notifications SET status = 'QUEUED', updated_at = ${wallNow}
+    WHERE id IN (
+      SELECT id FROM notif_svc.notifications
+      WHERE (status = 'SCHEDULED' AND (send_after IS NULL OR send_after <= ${now}))
+         OR (status = 'QUEUED' AND updated_at < ${staleBefore})
+      ORDER BY created_at
+      LIMIT ${batch}
+      FOR UPDATE SKIP LOCKED
+    )
+    RETURNING id, candidate_id, event_key, channel, payload`;
+
+  for (const n of claimed) {
+    const queue = n.channel === 'WHATSAPP' ? whatsappQueue : smsQueue;
+    await enqueueJob(
+      queue,
+      n.channel === 'WHATSAPP' ? 'send-whatsapp' : 'send-sms',
+      { notificationId: n.id, candidateId: n.candidate_id, eventKey: n.event_key, payload: n.payload },
+      { jobId: `${n.channel.toLowerCase()}-${n.id}` }
+    );
+  }
+  return claimed.length;
+}
+
+async function dispatchDueDepartmentDeliveries(batch = 200): Promise<number> {
+  const now = await getVirtualNow();
+  const wallNow = new Date();
+  const staleBefore = new Date(Date.now() - STALE_QUEUED_MS);
+  const claimed = await prisma.$queryRaw<
+    Array<{ id: string; department_id: string; payload: Record<string, unknown>; signature: string; attempts: number }>
+  >`
+    UPDATE notif_svc.department_deliveries SET status = 'QUEUED', updated_at = ${wallNow}
+    WHERE id IN (
+      SELECT id FROM notif_svc.department_deliveries
+      WHERE (status IN ('SCHEDULED', 'PENDING') AND (send_after IS NULL OR send_after <= ${now}))
+         OR (status = 'FAILED' AND (next_attempt_at IS NULL OR next_attempt_at <= ${wallNow}))
+         OR (status = 'QUEUED' AND updated_at < ${staleBefore})
+      ORDER BY created_at
+      LIMIT ${batch}
+      FOR UPDATE SKIP LOCKED
+    )
+    RETURNING id, department_id, payload, signature, attempts`;
+
+  for (const d of claimed) {
+    await enqueueJob(
+      deptWebhookQueue,
+      'deliver-dept-webhook',
+      { deliveryId: d.id, departmentId: d.department_id, payload: d.payload, signature: d.signature },
+      { jobId: `dept-${d.id}-a${d.attempts}` }
+    );
+  }
+  return claimed.length;
+}
+
+function startDispatcher(intervalMs = 1000) {
+  let busy = false;
+  let lastReconcile = 0;
+  setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      await dispatchDueNotifications();
+      await dispatchDueDepartmentDeliveries();
+      if (Date.now() - lastReconcile > 30_000) {
+        lastReconcile = Date.now();
+        const r = await reconcileSms();
+        if (r.fallbacksQueued > 0) logger.info('SMS reconciliation scheduled WhatsApp fallbacks', r);
+      }
+    } catch (err) {
+      logger.error('Dispatcher tick failed', { error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      busy = false;
+    }
+  }, intervalMs);
+}
+
 async function start() {
   startOutboxRelay('notif_svc', SERVICE_NAME);
   startWorkers();
+  startDispatcher();
   startStreamConsumer({
     groupName: 'notif-svc-group',
     consumerName: `notif-${process.pid}`,

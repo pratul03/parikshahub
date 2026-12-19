@@ -224,13 +224,25 @@ async function handleDomainEvent(envelope: EventEnvelope) {
       }
       await redis.del(`read:admit:${p.candidateId}`);
     } else if (envelope.eventType === 'AdmitCardInvalidated') {
-      const p = envelope.payload as { candidateId: string; qrToken: string; reason: string };
-      await tx.qrRegistry.updateMany({
+      const p = envelope.payload as { candidateId: string; qrToken: string; version: number; reason: string };
+      // Record the invalidation even if the "generated" event for this card has
+      // not arrived yet, so a late AdmitCardGenerated cannot make it valid.
+      await tx.qrRegistry.upsert({
         where: { qrToken: p.qrToken },
-        data: { isValid: false, invalidReason: p.reason, updatedAt: new Date() },
+        update: { isValid: false, invalidReason: p.reason, updatedAt: new Date() },
+        create: {
+          qrToken: p.qrToken,
+          candidateId: p.candidateId,
+          type: 'ADMIT_CARD',
+          isValid: false,
+          invalidReason: p.reason,
+          metadata: { version: p.version },
+        },
       });
+      // Only the card the view currently shows can be downgraded; an old
+      // version's invalidation arriving after the new card must not hide it.
       await tx.admitCardView.updateMany({
-        where: { candidateId: p.candidateId },
+        where: { candidateId: p.candidateId, version: { lte: p.version } },
         data: { status: 'REGENERATING', updatedAt: new Date() },
       });
       await redis.del(`read:qr:${p.qrToken}`, `read:admit:${p.candidateId}`);
@@ -247,60 +259,53 @@ async function handleDomainEvent(envelope: EventEnvelope) {
         pdfS3Key: string;
         version: number;
       };
-      await tx.admitCardView.upsert({
-        where: { candidateId: p.candidateId },
-        update: {
-          photoKey: p.photoKey,
-          status: 'VALID',
-          centreId: p.centreId,
-          shiftId: p.shiftId,
-          seatNumber: p.seatNumber,
-          qrToken: p.qrToken,
-          pdfS3Key: p.pdfS3Key,
-          version: p.version,
-          updatedAt: new Date(),
-        },
-        create: {
-          candidateId: p.candidateId,
-          rollNumber: p.rollNumber,
-          candidateName: p.candidateName,
-          photoKey: p.photoKey,
-          status: 'VALID',
-          centreId: p.centreId,
-          shiftId: p.shiftId,
-          seatNumber: p.seatNumber,
-          qrToken: p.qrToken,
-          pdfS3Key: p.pdfS3Key,
-          version: p.version,
-        },
-      });
-      await tx.qrRegistry.upsert({
-        where: { qrToken: p.qrToken },
-        update: {
-          isValid: true,
-          metadata: {
-            rollNumber: p.rollNumber,
+      const existingView = await tx.admitCardView.findUnique({ where: { candidateId: p.candidateId } });
+      const isNewest = !existingView || p.version >= existingView.version;
+      if (isNewest) {
+        await tx.admitCardView.upsert({
+          where: { candidateId: p.candidateId },
+          update: {
+            photoKey: p.photoKey,
+            status: 'VALID',
             centreId: p.centreId,
             shiftId: p.shiftId,
             seatNumber: p.seatNumber,
+            qrToken: p.qrToken,
+            pdfS3Key: p.pdfS3Key,
             version: p.version,
+            updatedAt: new Date(),
           },
-          updatedAt: new Date(),
-        },
-        create: {
-          qrToken: p.qrToken,
-          candidateId: p.candidateId,
-          type: 'ADMIT_CARD',
-          isValid: true,
-          metadata: {
+          create: {
+            candidateId: p.candidateId,
             rollNumber: p.rollNumber,
+            candidateName: p.candidateName,
+            photoKey: p.photoKey,
+            status: 'VALID',
             centreId: p.centreId,
             shiftId: p.shiftId,
             seatNumber: p.seatNumber,
+            qrToken: p.qrToken,
+            pdfS3Key: p.pdfS3Key,
             version: p.version,
           },
-        },
-      });
+        });
+      }
+      const metadata = {
+        rollNumber: p.rollNumber,
+        centreId: p.centreId,
+        shiftId: p.shiftId,
+        seatNumber: p.seatNumber,
+        version: p.version,
+      };
+      const existingQr = await tx.qrRegistry.findUnique({ where: { qrToken: p.qrToken } });
+      if (!existingQr) {
+        await tx.qrRegistry.create({
+          data: { qrToken: p.qrToken, candidateId: p.candidateId, type: 'ADMIT_CARD', isValid: true, metadata },
+        });
+      } else if (existingQr.isValid) {
+        await tx.qrRegistry.update({ where: { qrToken: p.qrToken }, data: { metadata, updatedAt: new Date() } });
+      }
+      // An invalidated token stays invalid: invalidation is final.
       await redis.del(`read:admit:${p.candidateId}`, `read:qr:${p.qrToken}`);
     } else if (envelope.eventType === 'ResultPublished') {
       const p = envelope.payload as {

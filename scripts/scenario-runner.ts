@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { config, createSeededRng, getPrisma, getRedis, publishEventToStream, buildEvent } from '@parikshahub/shared';
+import {
+  config,
+  createSeededRng,
+  getPrisma,
+  getRedis,
+  publishEventToStream,
+  buildEvent,
+  createQueue,
+  QUEUES,
+} from '@parikshahub/shared';
 
 const args = process.argv.slice(2);
 const seedArg = args.find((a) => a.startsWith('--seed='));
@@ -230,6 +239,7 @@ async function runScenarios() {
 
   if (TARGET === 'all' || TARGET === '5') {
     const cid = candidateIds[1];
+    const cardBefore = await prisma.admitCard.findFirst({ where: { candidateId: cid }, orderBy: { version: 'desc' } });
     await fetch(`${config.services.application}/candidates/${cid}/photo`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', 'x-role': 'candidate', 'x-user-id': cid },
@@ -242,6 +252,16 @@ async function runScenarios() {
       });
       return Boolean(card && card.version >= 2 && card.status === 'VALID');
     }, 10000, 'photo update admit card v2 VALID');
+    if (cardBefore) {
+      const old = await prisma.admitCard.findUnique({ where: { id: cardBefore.id } });
+      assert.equal(old?.status, 'INVALIDATED', 'Superseded admit card must be INVALIDATED');
+      await pollUntil(async () => {
+        const qr = await fetch(`${config.services.readModel}/qr/${cardBefore.qrToken}`).then(
+          (r) => r.json() as Promise<{ valid: boolean }>
+        );
+        return qr.valid === false;
+      }, 10000, 'superseded QR shows invalid');
+    }
     console.log('PASS Scenario 5: Photo update regenerated single card with priority');
   }
 
@@ -365,6 +385,13 @@ async function runScenarios() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ shiftId: 'S1', version: 2, keyType: 'REVISED', answers: revisedKey }),
     });
+    // While S1 is being re-scored the gate must be shut (last year's failure).
+    const midRescorePub = await fetch(`${config.services.scoring}/results/publish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Should be blocked mid-rescore' }),
+    });
+    assert.equal(midRescorePub.status, 409, 'Publication must be blocked while re-scoring is in flight');
     await sleep(150);
     tempScoringWorker.kill('SIGKILL');
 
@@ -373,6 +400,20 @@ async function runScenarios() {
       const totalS1 = await prisma.score.count({ where: { shiftId: 'S1' } });
       return v2Count === totalS1 && totalS1 > 0;
     }, 15000, 'all S1 sheets rescored with key v2');
+
+    // A late/retried job from before the revision must not drag marks back to v1.
+    const s1Score = await prisma.score.findFirstOrThrow({ where: { shiftId: 'S1' } });
+    const scoringQueue = createQueue(QUEUES.SCORING);
+    await scoringQueue.add(
+      'score-sheet',
+      { sheetId: s1Score.sheetId, candidateId: s1Score.candidateId, shiftId: 'S1', answerKeyVersion: 1 },
+      { jobId: `stale-replay-${SEED}-${Date.now()}` }
+    );
+    await sleep(1500);
+    const afterReplay = await prisma.score.findUniqueOrThrow({ where: { id: s1Score.id } });
+    assert.equal(afterReplay.answerKeyVersion, 2, 'Stale scoring job must not overwrite revised-key marks');
+    assert.equal(afterReplay.rawMarks, s1Score.rawMarks, 'Stale scoring job must not change marks');
+    await scoringQueue.close();
     console.log('PASS Scenarios 10 & 11: Revised key re-scoring survived worker crash');
   }
 
@@ -392,20 +433,36 @@ async function runScenarios() {
       body: JSON.stringify({ smsDropNextCount: 5, downDepartments: ['DEPT-01'] }),
     });
 
-    await fetch(`${config.services.scoring}/normalisation/run`, {
+    // Every shift needs a final key before publication. S2 had no objections
+    // upheld, so its final key has the same answers as the provisional one.
+    if (!(await prisma.answerKey.findFirst({ where: { shiftId: 'S2', isActive: true, keyType: 'REVISED' } }))) {
+      await fetch(`${config.services.scoring}/answer-keys`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ shiftId: 'S2', version: 2, keyType: 'REVISED', answers: baseKey }),
+      });
+    }
+    await pollUntil(async () => {
+      const cnt = await prisma.answerSheet.count({ where: { status: { in: ['PENDING', 'NEEDS_REVIEW'] } } });
+      return cnt === 0;
+    }, 15000, 'all sheets scored against final keys');
+
+    const normRes = await fetch(`${config.services.scoring}/normalisation/run`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reason: 'Final normalisation v1' }),
     });
+    assert.equal(normRes.status, 200, 'Normalisation should run once scoring is complete');
 
     const clk = await fetch(`${config.services.application}/clock`).then((r) => r.json() as Promise<{ virtualNow: string }>);
     const futurePublishAt = new Date(new Date(clk.virtualNow).getTime() + 60000).toISOString();
 
-    await fetch(`${config.services.scoring}/results/publish`, {
+    const pubRes = await fetch(`${config.services.scoring}/results/publish`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ publishAt: futurePublishAt, reason: 'Initial publication' }),
     });
+    assert.equal(pubRes.status, 200, `Publication should pass the gate: ${await pubRes.clone().text()}`);
 
     const sampleScore = await prisma.score.findFirstOrThrow();
     const sampleCand = sampleScore.candidateId;
@@ -419,6 +476,19 @@ async function runScenarios() {
     });
     assert.equal(prePub.status, 403, 'Result must not be visible before announced minute');
 
+    // Invariant 6 also covers SMS and department webhooks: give the
+    // dispatcher a few ticks, then check nothing left before publishAt.
+    await pollUntil(async () => (await prisma.notification.count({ where: { eventKey: 'RESULT_REV_1' } })) > 0, 10000, 'result notifications recorded');
+    await sleep(2500);
+    const leakedSms = await prisma.notification.count({
+      where: { eventKey: 'RESULT_REV_1', status: { not: 'SCHEDULED' } },
+    });
+    assert.equal(leakedSms, 0, 'No result SMS may be sent before the announced minute');
+    const leakedDept = await prisma.departmentDelivery.count({
+      where: { revisionNumber: 1, status: { notIn: ['SCHEDULED'] } },
+    });
+    assert.equal(leakedDept, 0, 'No department webhook may be sent before the announced minute');
+
     await fetch(`${config.services.application}/clock`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -429,11 +499,12 @@ async function runScenarios() {
     });
     assert.equal(postPub.status, 200, 'Result must be visible after announced minute');
 
-    await sleep(1000);
-    const recSms = await fetch(`${config.services.notification}/notifications/reconcile-sms`, {
-      method: 'POST',
-    }).then((r) => r.json() as Promise<{ silentDrops: number; fallbacksQueued: number }>);
-    assert.ok(recSms.silentDrops >= 1 && recSms.fallbacksQueued >= 1, 'SMS silent drops must trigger WhatsApp fallback');
+    await pollUntil(async () => {
+      await fetch(`${config.services.notification}/notifications/reconcile-sms`, { method: 'POST' });
+      const silent = await prisma.notification.count({ where: { channel: 'SMS', status: 'FAILED_SILENT' } });
+      const wa = await prisma.notification.count({ where: { channel: 'WHATSAPP', status: 'DELIVERED' } });
+      return silent >= 1 && wa >= silent;
+    }, 20000, 'silently dropped SMS reached via WhatsApp');
 
     await fetch(`${config.services.scoring}/normalisation/run`, {
       method: 'POST',

@@ -22,6 +22,8 @@ const PORT = Number(process.env.PORT || 4002);
 const logger = createLogger(SERVICE_NAME);
 const prisma = getPrisma();
 const admitCardQueue = createQueue(QUEUES.ADMIT_CARD);
+/** Bulk transactions at full scale run far past Prisma's 5 s default. */
+const BULK_TX = { timeout: 10 * 60_000, maxWait: 30_000 };
 
 const app = express();
 app.use(cors());
@@ -260,7 +262,7 @@ app.post('/allocations/run', async (req, res) => {
       }
 
       return { allocatedCount, unallocatedCount };
-    });
+    }, BULK_TX);
 
     res.json({ ok: true, runId, ...summary });
   } catch (err: unknown) {
@@ -376,7 +378,7 @@ app.post('/centres/:id/cancel', async (req, res) => {
       }
 
       return { displacedCount: displacedCands.length, reallocatedCount: reallocated, priorityJobs };
-    });
+    }, BULK_TX);
 
     if (!result) return res.status(404).json({ error: 'Centre not found' });
 
@@ -446,7 +448,7 @@ app.post('/admit-cards/generate', async (_req, res) => {
         jobs.push({ candidateId: alloc.candidateId, version: nextVersion });
       }
       return jobs;
-    });
+    }, BULK_TX);
 
     for (const j of jobsToEnqueue) {
       await enqueueJob(
@@ -570,8 +572,43 @@ async function handleDomainEvent(envelope: EventEnvelope) {
   });
 }
 
+const STUCK_CARD_MS = 2 * 60_000;
+
+/**
+ * Scenario 4: card rows are created PENDING and committed before their jobs are
+ * enqueued. A crash in between, or a job lost from Redis, would leave a gap.
+ * Re-enqueue PENDING cards that have not moved for a while, with the same job
+ * id they were first given, so a card whose job is still waiting is not
+ * queued twice. The worker skips cards that are no longer PENDING.
+ */
+async function sweepStuckAdmitCards(batch = 1000): Promise<number> {
+  const stuck = await prisma.admitCard.findMany({
+    where: { status: 'PENDING', updatedAt: { lt: new Date(Date.now() - STUCK_CARD_MS) } },
+    select: { candidateId: true, version: true },
+    orderBy: { updatedAt: 'asc' },
+    take: batch,
+  });
+  for (const c of stuck) {
+    await enqueueJob(
+      admitCardQueue,
+      'generate-admit-card',
+      { candidateId: c.candidateId, version: c.version, priorityReason: c.version > 1 ? 'SWEEP_REISSUE' : undefined },
+      { priority: c.version > 1 ? 1 : 10, jobId: `admit-${c.candidateId}-v${c.version}` }
+    );
+  }
+  if (stuck.length > 0) logger.warn('Re-enqueued stuck PENDING admit cards', { count: stuck.length });
+  return stuck.length;
+}
+
+app.post('/admit-cards/sweep', async (_req, res) => {
+  res.json({ ok: true, reenqueued: await sweepStuckAdmitCards() });
+});
+
 async function start() {
   startOutboxRelay('alloc_svc', SERVICE_NAME);
+  setInterval(() => {
+    sweepStuckAdmitCards().catch((err) => logger.error('Admit card sweeper failed', { error: String(err) }));
+  }, 30_000);
   startStreamConsumer({
     groupName: 'alloc-svc-group',
     consumerName: `alloc-${process.pid}`,

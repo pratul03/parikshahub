@@ -15,9 +15,17 @@ import {
   putObject,
   ensureBucket,
   getVirtualNow,
+  getObjectBuffer,
   QUEUES,
   type EventEnvelope,
 } from '@parikshahub/shared';
+
+/** Serialises key changes, normalisation and publication against each other. */
+const SCORING_PIPELINE_LOCK = 400301;
+/** Bulk transactions at full scale run far past Prisma's 5 s default. */
+const BULK_TX = { timeout: 10 * 60_000, maxWait: 30_000 };
+/** Key types that count as final for publication (Invariant 6). */
+const FINAL_KEY_TYPES = ['REVISED', 'FINAL'];
 
 const SERVICE_NAME = 'scoring-service';
 const PORT = Number(process.env.PORT || 4003);
@@ -101,6 +109,8 @@ app.post('/scans/batches/:batchId/chunk', async (req, res) => {
       ],
       skipDuplicates: true,
     });
+    // If we crash between this insert and the enqueue below, the sheet stays
+    // PENDING and the stuck-sheet sweeper re-ingests it (Invariant 4).
 
     if (inserted.count > 0) {
       await enqueueJob(
@@ -256,7 +266,9 @@ app.post('/answer-keys', async (req, res) => {
   };
 
   try {
+    const stamp = new Date();
     const sheetsToScore = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SCORING_PIPELINE_LOCK})`;
       await tx.answerKey.updateMany({ where: { shiftId }, data: { isActive: false } });
       await tx.answerKey.upsert({
         where: { shiftId_version: { shiftId, version } },
@@ -271,18 +283,26 @@ app.post('/answer-keys', async (req, res) => {
         },
       });
 
-      return tx.answerSheet.findMany({
-        where: { shiftId, status: { in: ['PENDING', 'SCORED'] } },
-        select: { id: true, candidateId: true, shiftId: true },
+      // Every scored sheet of this shift is now stale. Putting it back to
+      // PENDING in the same transaction means the publication gate is closed
+      // until the re-score has actually happened, not just been enqueued.
+      await tx.answerSheet.updateMany({
+        where: { shiftId, status: 'SCORED' },
+        data: { status: 'PENDING', updatedAt: stamp },
       });
-    });
+
+      return tx.answerSheet.findMany({
+        where: { shiftId, status: 'PENDING' },
+        select: { id: true, candidateId: true, shiftId: true, updatedAt: true },
+      });
+    }, BULK_TX);
 
     for (const s of sheetsToScore) {
       await enqueueJob(
         scoringQueue,
         'score-sheet',
-        { sheetId: s.id, candidateId: s.candidateId, shiftId: s.shiftId, answerKeyVersion: version },
-        { jobId: `score-${s.id}-k${version}` }
+        { sheetId: s.id, candidateId: s.candidateId, shiftId: s.shiftId },
+        { jobId: `score-${s.id}-${s.updatedAt.getTime()}` }
       );
     }
 
@@ -310,6 +330,13 @@ app.post('/normalisation/run', async (req, res) => {
 
   try {
     const result = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SCORING_PIPELINE_LOCK})`;
+      // Shift statistics over a partial set of sheets would be wrong for
+      // everyone, so normalisation waits for review and re-scoring to finish.
+      const unfinished = await tx.answerSheet.count({ where: { status: { in: ['PENDING', 'NEEDS_REVIEW'] } } });
+      if (unfinished > 0) {
+        return { blocked: true as const, unfinished };
+      }
       const scores = await tx.score.findMany({
         select: { id: true, candidateId: true, shiftId: true, rawMarks: true },
       });
@@ -368,9 +395,15 @@ app.post('/normalisation/run', async (req, res) => {
       }
 
       return { normalisationVersion: nextVersion, overallMean, overallStd, shiftStats };
-    });
+    }, BULK_TX);
 
     if (!result) return res.status(400).json({ error: 'No scores available to normalise' });
+    if ('blocked' in result) {
+      return res.status(409).json({
+        error: 'Normalisation blocked: sheets are still pending scoring or human review',
+        remainingCount: result.unfinished,
+      });
+    }
     res.json({ ok: true, ...result });
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -503,6 +536,7 @@ async function computeAndPersistMerit(
       departmentId: deptId,
       revisionNumber,
       reason,
+      publishAt: publishAt.toISOString(),
       selectedCandidates: selected,
     });
   }
@@ -520,7 +554,9 @@ app.post('/results/publish', async (req, res) => {
     const targetPublishAt = publishAt ? new Date(publishAt) : await getVirtualNow();
 
     const outcome = await prisma.$transaction(async (tx) => {
-      // Invariant 6: Publication gate checks no PENDING or NEEDS_REVIEW sheets remain
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SCORING_PIPELINE_LOCK})`;
+
+      // Invariant 6, check 1: nothing is waiting to be scored or reviewed.
       const remainingCount = await tx.answerSheet.count({
         where: { status: { in: ['PENDING', 'NEEDS_REVIEW'] } },
       });
@@ -528,10 +564,48 @@ app.post('/results/publish', async (req, res) => {
         return { blocked: 409 as const, error: 'Publication blocked: unscored or human-review sheets remain', remainingCount };
       }
 
+      // Check 2: every shift that has scores has a final (not provisional) key.
+      const scoredShifts = await tx.score.findMany({ distinct: ['shiftId'], select: { shiftId: true } });
+      const activeKeys = await tx.answerKey.findMany({ where: { isActive: true } });
+      const activeByShift = new Map(activeKeys.map((k) => [k.shiftId, k]));
+      const notFinal = scoredShifts
+        .map((s) => s.shiftId)
+        .filter((id) => !FINAL_KEY_TYPES.includes(activeByShift.get(id)?.keyType || ''));
+      if (notFinal.length > 0) {
+        return {
+          blocked: 409 as const,
+          error: `Publication blocked: no final answer key for shift(s) ${notFinal.join(', ')}`,
+        };
+      }
+
+      // Check 3: every score was produced by the active key of its shift.
+      // (A revised key applied to two shifts but not the third is exactly this.)
+      const [{ stale }] = await tx.$queryRaw<Array<{ stale: bigint }>>`
+        SELECT count(*)::bigint AS stale
+        FROM scoring_svc.scores s
+        JOIN scoring_svc.answer_keys k ON k.shift_id = s.shift_id AND k.is_active
+        WHERE s.answer_key_version <> k.version`;
+      if (Number(stale) > 0) {
+        return {
+          blocked: 409 as const,
+          error: 'Publication blocked: some scores were not computed with the active answer key',
+          remainingCount: Number(stale),
+        };
+      }
+
+      // Check 4: normalisation ran after the last re-score and covers every score.
       const normAgg = await tx.normalisationRun.aggregate({ _max: { version: true } });
       const normVer = normAgg._max.version || 0;
       if (normVer === 0) {
         return { blocked: 409 as const, error: 'Publication blocked: normalisation has not been run' };
+      }
+      const unnormalised = await tx.score.count({ where: { normalisationVersion: { not: normVer } } });
+      if (unnormalised > 0) {
+        return {
+          blocked: 409 as const,
+          error: `Publication blocked: ${unnormalised} score(s) are not normalised with the latest run (v${normVer})`,
+          remainingCount: unnormalised,
+        };
       }
 
       const revAgg = await tx.publicationState.aggregate({ _max: { revisionNumber: true } });
@@ -551,7 +625,7 @@ app.post('/results/publish', async (req, res) => {
 
       const summary = await computeAndPersistMerit(tx, nextRevision, reason, targetPublishAt, normVer);
       return { blocked: null, revisionNumber: nextRevision, publishAt: targetPublishAt.toISOString(), ...summary };
-    });
+    }, BULK_TX);
 
     if (outcome.blocked) {
       return res.status(outcome.blocked).json({ error: outcome.error, remainingCount: outcome.remainingCount });
@@ -633,9 +707,56 @@ async function handleDomainEvent(envelope: EventEnvelope) {
   });
 }
 
+const STUCK_SHEET_MS = 2 * 60_000;
+
+/**
+ * Invariant 4: a sheet row that is PENDING but whose job was never enqueued
+ * (crash between insert and enqueue, or a job lost from Redis) would never be
+ * scored. Re-ingest PENDING sheets that have not moved for a while. The job id
+ * is derived from the row's updatedAt, so repeated sweeps of the same stuck
+ * row collapse into one job, and scoring itself is idempotent.
+ */
+async function sweepStuckSheets(batch = 1000): Promise<number> {
+  const stuck = await prisma.answerSheet.findMany({
+    where: { status: 'PENDING', updatedAt: { lt: new Date(Date.now() - STUCK_SHEET_MS) } },
+    select: { id: true, candidateId: true, shiftId: true, s3Key: true, updatedAt: true },
+    orderBy: { updatedAt: 'asc' },
+    take: batch,
+  });
+  for (const sheet of stuck) {
+    let flags: { isCorrupt?: boolean; isUnreadable?: boolean } = {};
+    try {
+      flags = JSON.parse((await getObjectBuffer(sheet.s3Key)).toString('utf-8'));
+    } catch {
+      flags = { isCorrupt: true };
+    }
+    await enqueueJob(
+      scanIngestQueue,
+      'ingest-sheet',
+      {
+        sheetId: sheet.id,
+        candidateId: sheet.candidateId,
+        shiftId: sheet.shiftId,
+        isCorrupt: Boolean(flags.isCorrupt),
+        isUnreadable: Boolean(flags.isUnreadable),
+      },
+      { jobId: `ingest-sweep-${sheet.id}-${sheet.updatedAt.getTime()}` }
+    );
+  }
+  if (stuck.length > 0) logger.warn('Re-ingested stuck PENDING sheets', { count: stuck.length });
+  return stuck.length;
+}
+
+app.post('/scans/sweep', async (_req, res) => {
+  res.json({ ok: true, reingested: await sweepStuckSheets() });
+});
+
 async function start() {
   await ensureBucket().catch((e) => logger.warn('Bucket init deferred', { error: String(e) }));
   startOutboxRelay('scoring_svc', SERVICE_NAME);
+  setInterval(() => {
+    sweepStuckSheets().catch((err) => logger.error('Sheet sweeper failed', { error: String(err) }));
+  }, 30_000);
   startStreamConsumer({
     groupName: 'scoring-svc-group',
     consumerName: `scoring-${process.pid}`,

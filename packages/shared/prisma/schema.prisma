@@ -478,9 +478,12 @@ model Notification {
   status      String
   vendorMsgId String?  @map("vendor_msg_id")
   payload     Json
+  /// Not sent before this instant (virtual clock). Result notifications must not leak before publishAt.
+  sendAfter   DateTime? @map("send_after") @db.Timestamptz
   createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
   updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz
 
+  @@index([status, sendAfter])
   @@unique([candidateId, eventKey, channel])
   @@map("notifications")
   @@schema("notif_svc")
@@ -509,10 +512,16 @@ model DepartmentDelivery {
   attempts       Int       @default(0)
   lastError      String?   @map("last_error")
   deliveredAt    DateTime? @map("delivered_at") @db.Timestamptz
+  /// Not delivered before this instant (virtual clock).
+  sendAfter      DateTime? @map("send_after") @db.Timestamptz
+  /// Earliest time the sweeper may retry a failed delivery.
+  nextAttemptAt  DateTime? @map("next_attempt_at") @db.Timestamptz
   createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime  @default(now()) @map("updated_at") @db.Timestamptz
 
   department Department @relation(fields: [departmentId], references: [id])
 
+  @@index([status, nextAttemptAt])
   @@unique([departmentId, revisionNumber, eventId])
   @@map("department_deliveries")
   @@schema("notif_svc")

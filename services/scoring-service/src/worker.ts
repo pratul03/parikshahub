@@ -56,7 +56,13 @@ async function start() {
           return { status: 'FLAGGED_ABSENT' as const };
         }
 
-        if (isUnreadable) {
+        // A sheet a person already read (review RESOLVED) is scored from their
+        // responses; re-ingesting it must not send it back to the review queue.
+        const resolvedReview = isUnreadable
+          ? await tx.reviewQueue.findFirst({ where: { sheetId, status: 'RESOLVED' } })
+          : null;
+
+        if (isUnreadable && !resolvedReview) {
           const sheet = await tx.answerSheet.findUnique({ where: { id: sheetId } });
           await tx.answerSheet.update({
             where: { id: sheetId },
@@ -78,15 +84,18 @@ async function start() {
           return { status: 'NEEDS_REVIEW' as const };
         }
 
-        return { status: 'QUEUED_FOR_SCORING' as const };
+        const current = await tx.answerSheet.findUnique({ where: { id: sheetId }, select: { updatedAt: true } });
+        return { status: 'QUEUED_FOR_SCORING' as const, stamp: current?.updatedAt.getTime() ?? Date.now() };
       });
 
       if (outcome.status === 'QUEUED_FOR_SCORING') {
+        // Keyed on the sheet's updatedAt so a re-score after a key change is a
+        // new job, while duplicate ingests of the same state collapse to one.
         await enqueueJob(
           scoringQueue,
           'score-sheet',
           { sheetId, candidateId, shiftId },
-          { jobId: `score-initial-${sheetId}` }
+          { jobId: `score-${sheetId}-${outcome.stamp}` }
         );
       }
 
@@ -96,11 +105,11 @@ async function start() {
   );
 
   // 2. Scoring Worker (idempotent, crash-safe, records score trace)
-  createManagedWorker<{ sheetId: string; candidateId: string; shiftId: string; answerKeyVersion?: number }>(
+  createManagedWorker<{ sheetId: string; candidateId: string; shiftId: string }>(
     QUEUES.SCORING,
     SERVICE_NAME,
     async (job) => {
-      const { sheetId, candidateId, shiftId, answerKeyVersion } = job.data;
+      const { sheetId, candidateId, shiftId } = job.data;
 
       return prisma.$transaction(async (tx) => {
         const sheet = await tx.answerSheet.findUnique({ where: { id: sheetId } });
@@ -109,9 +118,10 @@ async function start() {
           return { skipped: true, reason: sheet.status };
         }
 
-        const key = answerKeyVersion
-          ? await tx.answerKey.findUnique({ where: { shiftId_version: { shiftId, version: answerKeyVersion } } })
-          : await tx.answerKey.findFirst({ where: { shiftId, isActive: true }, orderBy: { version: 'desc' } });
+        // Always the key that is active *now*, never one named in the job: a
+        // retried or late job from before a key revision must not overwrite
+        // marks computed with the newer key.
+        const key = await tx.answerKey.findFirst({ where: { shiftId, isActive: true }, orderBy: { version: 'desc' } });
 
         if (!key) return { skipped: true, reason: 'NO_ANSWER_KEY' };
 
@@ -132,6 +142,8 @@ async function start() {
           wrongCount: calc.wrongCount,
           blankCount: calc.blankCount,
         };
+        const marksChanged =
+          !prevScore || prevScore.answerKeyVersion !== key.version || prevScore.rawMarks !== calc.rawMarks;
         if (prevScore && prevScore.answerKeyVersion !== key.version) {
           trace.previousRawMarks = prevScore.rawMarks;
           trace.previousKeyVersion = prevScore.answerKeyVersion;
@@ -147,6 +159,9 @@ async function start() {
             wrongCount: calc.wrongCount,
             blankCount: calc.blankCount,
             scoreTrace: trace as Prisma.InputJsonValue,
+            // New raw marks invalidate the old normalised marks; the
+            // publication gate refuses to publish until normalisation reruns.
+            ...(marksChanged ? { normalisationVersion: 0, normalisedMarks: null } : {}),
             updatedAt: new Date(),
           },
           create: {

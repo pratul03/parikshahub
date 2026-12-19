@@ -31,6 +31,10 @@ const smsStore = new Map<string, { phone: string; message: string; status: 'DELI
 const whatsappStore = new Map<string, { phone: string; message: string; status: string }>();
 const deptReceived = new Map<string, Array<{ receivedAt: string; signatureValid: boolean; payload: unknown }>>();
 const smsTimestamps: number[] = [];
+// Vendors dedupe on the client's reference, as real SMS/WhatsApp APIs do.
+const smsByClientRef = new Map<string, string>();
+const waByClientRef = new Map<string, string>();
+const deptSeenDeliveryIds = new Set<string>();
 
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: SERVICE_NAME, timestamp: new Date().toISOString() });
@@ -136,8 +140,12 @@ app.post('/sms/send', (req, res) => {
   }
   smsTimestamps.push(now);
 
-  const { phone, message } = req.body as { phone: string; message: string };
+  const { phone, message, clientRef } = req.body as { phone: string; message: string; clientRef?: string };
+  if (clientRef && smsByClientRef.has(clientRef)) {
+    return res.json({ accepted: true, msgId: smsByClientRef.get(clientRef), duplicate: true });
+  }
   const msgId = `SMS-${randomUUID().slice(0, 12)}`;
+  if (clientRef) smsByClientRef.set(clientRef, msgId);
   let dropped = false;
   if (faultConfig.smsDropNextCount > 0) {
     faultConfig.smsDropNextCount--;
@@ -159,8 +167,12 @@ app.get('/sms/status/:msgId', (req, res) => {
 
 // ==================== WHATSAPP VENDOR SIMULATOR ====================
 app.post('/whatsapp/send', (req, res) => {
-  const { phone, message } = req.body as { phone: string; message: string };
+  const { phone, message, clientRef } = req.body as { phone: string; message: string; clientRef?: string };
+  if (clientRef && waByClientRef.has(clientRef)) {
+    return res.json({ accepted: true, msgId: waByClientRef.get(clientRef), status: 'DELIVERED', duplicate: true });
+  }
   const msgId = `WA-${randomUUID().slice(0, 12)}`;
+  if (clientRef) waByClientRef.set(clientRef, msgId);
   whatsappStore.set(msgId, { phone, message, status: 'DELIVERED' });
   res.json({ accepted: true, msgId, status: 'DELIVERED' });
 });
@@ -177,6 +189,11 @@ app.post('/departments/:deptId/webhook', (req, res) => {
   if (!valid) {
     return res.status(401).json({ error: 'Invalid HMAC signature' });
   }
+  const deliveryId = req.header('x-parikshahub-delivery-id') || '';
+  if (deliveryId && deptSeenDeliveryIds.has(deliveryId)) {
+    return res.json({ ok: true, deptId, verified: true, duplicate: true });
+  }
+  if (deliveryId) deptSeenDeliveryIds.add(deliveryId);
   if (!deptReceived.has(deptId)) deptReceived.set(deptId, []);
   deptReceived.get(deptId)!.push({
     receivedAt: new Date().toISOString(),

@@ -45,10 +45,18 @@ async function start() {
 
         await putObject(pdfKey, pdfContent, 'application/pdf');
 
-        await tx.admitCard.update({
-          where: { id: card.id },
+        // Invariant 8: a photo update or centre cancellation may have
+        // invalidated this card since we read it. Only a card that is still
+        // PENDING may become VALID; the row lock taken by this UPDATE orders
+        // us against the invalidating transaction. If we lost, the PDF in S3
+        // is an orphan and no AdmitCardGenerated event is announced.
+        const claimed = await tx.admitCard.updateMany({
+          where: { id: card.id, status: { in: ['PENDING', 'GENERATING'] } },
           data: { status: 'VALID', pdfS3Key: pdfKey, updatedAt: new Date() },
         });
+        if (claimed.count === 0) {
+          return { skipped: true, reason: 'INVALIDATED_WHILE_GENERATING' };
+        }
 
         await insertOutboxEvent(tx, 'alloc_svc', SERVICE_NAME, 'AdmitCardGenerated', {
           candidateId,
