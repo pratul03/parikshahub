@@ -35,6 +35,10 @@ Open http://localhost:3000.
   # Or a single scenario:
   pnpm scenario -- --seed=42 --scenario=4
   ```
+- **4,000-Candidate Allocation Scale Test** (determinism, zero overfills, 100% accessibility compliance):
+  ```bash
+  pnpm scale-test
+  ```
 - **Scaled-Down Result Lookup Load Test** (run after `pnpm scenario` populates published results):
   ```bash
   pnpm load-test            # warm cache

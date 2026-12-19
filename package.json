@@ -9,6 +9,7 @@
     "dev:local": "tsx scripts/dev-local.ts",
     "test": "tsx --test tests/**/*.test.ts",
     "scenario": "tsx scripts/scenario-runner.ts",
+    "scale-test": "tsx scripts/scale-test.ts",
     "load-test": "tsx scripts/load-test.ts"
   },
   "devDependencies": {

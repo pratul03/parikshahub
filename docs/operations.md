@@ -32,6 +32,18 @@ The platform runs via `docker compose up --build` (or `pnpm dev:local` natively)
 
 **Where it starts to struggle.** A single read-model process tops out at about 20,000 lookups a second from cache and about 12,000 from the database. Beyond that, adding concurrency only adds queueing: latency doubles with each step while throughput stays flat. On the cold path, at 500 concurrent connections the process falls behind accepting connections and clients see resets; at 1,000 the p99 passes half a second. No request failed inside the service (its log has no errors), so the limit is one Node event loop, not Postgres. Caveats: the load generator shares the machine, and 38 candidates is a small, hot data set, so production numbers per process would be somewhat lower.
 
+### 2b. 4,000-Candidate Deterministic Allocation Scale Test (`pnpm scale-test`)
+Run against the local OrbStack stack (10 centres × 3 shifts = 6,000 total seats, 1,200 ground-floor seats; `SCALE_COUNT=4000 SCALE_SEED=42`):
+
+| Metric | Measured Value |
+|---|---|
+| Candidates seeded (`eligible_candidates`) | 4,000 (413 ground-floor) in **419 ms** |
+| Allocation Run 1 | **1,927 ms** (**2,076 candidates/sec**) |
+| Allocation Run 2 (reset & re-run) | **2,304 ms** (**1,736 candidates/sec**) |
+| Deterministic exact match (Run 1 vs Run 2) | **true** (all 4,000 seats identical) |
+| Centre/shift overfills (Invariant 2) | **0** |
+| Accessibility violations | **0** (413 / 413 received ground-floor seats) |
+
 ## 3. Scaling to Full Production (9 Lakh Applicants, 20 Lakh Lookups/Hour)
 - **Result Day (20 lakh lookups/hr = ~555 req/s average, ~3,000–5,000 req/s burst)**:
   - Measured above: one `read-model-service` process serves ~20k lookups/s from cache and ~12k/s cold. Even the cold figure is ~20x the hourly average and 2–4x the burst, so 3–4 replicas behind a load balancer cover result day with room to lose one.
