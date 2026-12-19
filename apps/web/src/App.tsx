@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { ScenariosPanel } from './ScenariosPanel';
 
 const host = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
 const isProxied =
@@ -18,7 +19,7 @@ type Role = 'controller' | 'admin' | 'candidate' | 'helpdesk';
 
 export default function App() {
   const [role, setRole] = useState<Role>('controller');
-  const [tab, setTab] = useState<'ops' | 'candidate' | 'review' | 'qr' | 'trace'>('ops');
+  const [tab, setTab] = useState<'ops' | 'scenarios' | 'candidate' | 'review' | 'qr' | 'trace'>('ops');
   const [virtualNow, setVirtualNow] = useState<string>('');
   const [candidates, setCandidates] = useState<any[]>([]);
   const [selectedCandidateId, setSelectedCandidateId] = useState<string>('');
@@ -166,6 +167,7 @@ export default function App() {
         <nav className="tabs">
           {[
             ['ops', 'Operations & Simulators'],
+            ['scenarios', 'Scenarios (1–18)'],
             ['candidate', 'Candidate Portal'],
             ['review', `Human Review Queue (${openReviewCount})`],
             ['qr', 'QR Verification'],
@@ -379,6 +381,8 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {tab === 'scenarios' && <ScenariosPanel API={API} onLog={appendLog} />}
 
         {tab === 'candidate' && (
           <div>
