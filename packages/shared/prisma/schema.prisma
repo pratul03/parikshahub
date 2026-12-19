@@ -1,0 +1,601 @@
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["multiSchema"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  schemas  = ["app_svc", "alloc_svc", "scoring_svc", "notif_svc", "read_svc"]
+}
+
+// ==================== APPLICATION SERVICE (app_svc) ====================
+
+model AppOutboxEvent {
+  id            String    @id @db.Uuid
+  eventType     String    @map("event_type")
+  version       Int       @default(1)
+  correlationId String    @map("correlation_id")
+  payload       Json
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  publishedAt   DateTime? @map("published_at") @db.Timestamptz
+
+  @@map("outbox_events")
+  @@schema("app_svc")
+}
+
+model AppProcessedEvent {
+  eventId      String   @map("event_id") @db.Uuid
+  consumerName String   @map("consumer_name")
+  processedAt  DateTime @default(now()) @map("processed_at") @db.Timestamptz
+
+  @@id([eventId, consumerName])
+  @@map("processed_events")
+  @@schema("app_svc")
+}
+
+model Candidate {
+  id               String   @id @db.Uuid
+  rollNumber       String   @unique @map("roll_number")
+  name             String
+  email            String   @unique
+  phone            String
+  dob              DateTime @db.Date
+  photoKey         String   @map("photo_key")
+  photoVersion     Int      @default(1) @map("photo_version")
+  prefDistrict1    String   @map("pref_district_1")
+  prefDistrict2    String   @map("pref_district_2")
+  prefDistrict3    String   @map("pref_district_3")
+  needsGroundFloor Boolean  @default(false) @map("needs_ground_floor")
+  needsScribe      Boolean  @default(false) @map("needs_scribe")
+  feeWaiver        Boolean  @default(false) @map("fee_waiver")
+  feeStatus        String   @default("PENDING") @map("fee_status")
+  appliedAt        DateTime @default(now()) @map("applied_at") @db.Timestamptz
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  payments      Payment[]
+  ledgerEntries LedgerEntry[]
+  objections    Objection[]
+
+  @@map("candidates")
+  @@schema("app_svc")
+}
+
+model Payment {
+  id             String   @id @db.Uuid
+  candidateId    String   @map("candidate_id") @db.Uuid
+  idempotencyKey String   @unique @map("idempotency_key")
+  gatewayTxnId   String?  @unique @map("gateway_txn_id")
+  amountPaise    Int      @map("amount_paise")
+  status         String   @default("INITIATED")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  candidate Candidate @relation(fields: [candidateId], references: [id])
+
+  @@map("payments")
+  @@schema("app_svc")
+}
+
+model LedgerEntry {
+  id          String   @id @db.Uuid
+  candidateId String   @map("candidate_id") @db.Uuid
+  entryType   String   @map("entry_type")
+  referenceId String   @map("reference_id")
+  amountPaise Int      @map("amount_paise")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  candidate Candidate @relation(fields: [candidateId], references: [id])
+
+  @@unique([entryType, referenceId])
+  @@map("ledger_entries")
+  @@schema("app_svc")
+}
+
+model Objection {
+  id             String    @id @db.Uuid
+  candidateId    String    @map("candidate_id") @db.Uuid
+  shiftId        String    @map("shift_id")
+  questionNo     Int       @map("question_no")
+  proposedAnswer String    @map("proposed_answer")
+  reason         String
+  paymentStatus  String    @default("PENDING") @map("payment_status")
+  status         String    @default("OPEN")
+  refundStatus   String    @default("NONE") @map("refund_status")
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  resolvedAt     DateTime? @map("resolved_at") @db.Timestamptz
+
+  candidate Candidate @relation(fields: [candidateId], references: [id])
+
+  @@unique([candidateId, shiftId, questionNo])
+  @@map("objections")
+  @@schema("app_svc")
+}
+
+// ==================== ALLOCATION SERVICE (alloc_svc) ====================
+
+model AllocOutboxEvent {
+  id            String    @id @db.Uuid
+  eventType     String    @map("event_type")
+  version       Int       @default(1)
+  correlationId String    @map("correlation_id")
+  payload       Json
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  publishedAt   DateTime? @map("published_at") @db.Timestamptz
+
+  @@map("outbox_events")
+  @@schema("alloc_svc")
+}
+
+model AllocProcessedEvent {
+  eventId      String   @map("event_id") @db.Uuid
+  consumerName String   @map("consumer_name")
+  processedAt  DateTime @default(now()) @map("processed_at") @db.Timestamptz
+
+  @@id([eventId, consumerName])
+  @@map("processed_events")
+  @@schema("alloc_svc")
+}
+
+model Centre {
+  id               String   @id
+  district         String
+  name             String
+  totalSeats       Int      @map("total_seats")
+  groundFloorSeats Int      @map("ground_floor_seats")
+  isCancelled      Boolean  @default(false) @map("is_cancelled")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  occupancy   CentreShiftOccupancy[]
+  allocations Allocation[]
+
+  @@map("centres")
+  @@schema("alloc_svc")
+}
+
+model EligibleCandidate {
+  candidateId      String   @id @map("candidate_id") @db.Uuid
+  rollNumber       String   @map("roll_number")
+  name             String
+  photoKey         String   @map("photo_key")
+  photoVersion     Int      @default(1) @map("photo_version")
+  prefDistrict1    String   @map("pref_district_1")
+  prefDistrict2    String   @map("pref_district_2")
+  prefDistrict3    String   @map("pref_district_3")
+  needsGroundFloor Boolean  @default(false) @map("needs_ground_floor")
+  needsScribe      Boolean  @default(false) @map("needs_scribe")
+  isEligible       Boolean  @default(false) @map("is_eligible")
+  appliedAt        DateTime @map("applied_at") @db.Timestamptz
+
+  @@map("eligible_candidates")
+  @@schema("alloc_svc")
+}
+
+model Shift {
+  id        String   @id
+  name      String
+  examDate  DateTime @map("exam_date") @db.Date
+  startTime String   @map("start_time")
+
+  occupancy   CentreShiftOccupancy[]
+  allocations Allocation[]
+
+  @@map("shifts")
+  @@schema("alloc_svc")
+}
+
+model CentreShiftOccupancy {
+  centreId             String @map("centre_id")
+  shiftId              String @map("shift_id")
+  totalCapacity        Int    @map("total_capacity")
+  groundFloorCapacity  Int    @map("ground_floor_capacity")
+  allocatedTotal       Int    @default(0) @map("allocated_total")
+  allocatedGroundFloor Int    @default(0) @map("allocated_ground_floor")
+
+  centre Centre @relation(fields: [centreId], references: [id])
+  shift  Shift  @relation(fields: [shiftId], references: [id])
+
+  @@id([centreId, shiftId])
+  @@map("centre_shift_occupancy")
+  @@schema("alloc_svc")
+}
+
+model Allocation {
+  id              String   @id @db.Uuid
+  candidateId     String   @unique @map("candidate_id") @db.Uuid
+  centreId        String   @map("centre_id")
+  shiftId         String   @map("shift_id")
+  seatNumber      Int      @map("seat_number")
+  isGroundFloor   Boolean  @default(false) @map("is_ground_floor")
+  scribeAssigned  Boolean  @default(false) @map("scribe_assigned")
+  allocationRunId String   @map("allocation_run_id")
+  status          String   @default("ACTIVE")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  centre Centre @relation(fields: [centreId], references: [id])
+  shift  Shift  @relation(fields: [shiftId], references: [id])
+
+  @@unique([centreId, shiftId, seatNumber])
+  @@map("allocations")
+  @@schema("alloc_svc")
+}
+
+model AdmitCard {
+  id                 String   @id @db.Uuid
+  candidateId        String   @map("candidate_id") @db.Uuid
+  version            Int
+  qrToken            String   @unique @map("qr_token")
+  pdfS3Key           String?  @map("pdf_s3_key")
+  photoVersion       Int      @default(1) @map("photo_version")
+  centreId           String   @map("centre_id")
+  shiftId            String   @map("shift_id")
+  seatNumber         Int      @map("seat_number")
+  status             String   @default("PENDING")
+  invalidationReason String?  @map("invalidation_reason")
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@unique([candidateId, version])
+  @@map("admit_cards")
+  @@schema("alloc_svc")
+}
+
+// ==================== SCORING SERVICE (scoring_svc) ====================
+
+model ScoringOutboxEvent {
+  id            String    @id @db.Uuid
+  eventType     String    @map("event_type")
+  version       Int       @default(1)
+  correlationId String    @map("correlation_id")
+  payload       Json
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  publishedAt   DateTime? @map("published_at") @db.Timestamptz
+
+  @@map("outbox_events")
+  @@schema("scoring_svc")
+}
+
+model ScoringProcessedEvent {
+  eventId      String   @map("event_id") @db.Uuid
+  consumerName String   @map("consumer_name")
+  processedAt  DateTime @default(now()) @map("processed_at") @db.Timestamptz
+
+  @@id([eventId, consumerName])
+  @@map("processed_events")
+  @@schema("scoring_svc")
+}
+
+model CandidateInfo {
+  candidateId String   @id @map("candidate_id") @db.Uuid
+  rollNumber  String   @map("roll_number")
+  name        String
+  dob         DateTime @db.Date
+
+  @@map("candidate_info")
+  @@schema("scoring_svc")
+}
+
+model ScanBatch {
+  id             String   @id @db.Uuid
+  hubId          String   @map("hub_id")
+  batchChecksum  String   @unique @map("batch_checksum")
+  totalSheets    Int      @map("total_sheets")
+  uploadedChunks Json     @default("[]") @map("uploaded_chunks")
+  status         String   @default("UPLOADING")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  answerSheets AnswerSheet[]
+
+  @@map("scan_batches")
+  @@schema("scoring_svc")
+}
+
+model Attendance {
+  candidateId String   @map("candidate_id") @db.Uuid
+  shiftId     String   @map("shift_id")
+  centreId    String   @map("centre_id")
+  status      String
+  recordedAt  DateTime @map("recorded_at") @db.Timestamptz
+  syncedAt    DateTime @default(now()) @map("synced_at") @db.Timestamptz
+
+  @@id([candidateId, shiftId])
+  @@map("attendance")
+  @@schema("scoring_svc")
+}
+
+model AnswerSheet {
+  id            String   @id @db.Uuid
+  candidateId   String   @map("candidate_id") @db.Uuid
+  shiftId       String   @map("shift_id")
+  batchId       String?  @map("batch_id") @db.Uuid
+  s3Key         String   @map("s3_key")
+  imageChecksum String   @unique @map("image_checksum")
+  rawResponses  Json?    @map("raw_responses")
+  status        String   @default("PENDING")
+  flagReason    String?  @map("flag_reason")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  batch       ScanBatch?   @relation(fields: [batchId], references: [id])
+  reviewQueue ReviewQueue?
+  scores      Score[]
+
+  @@unique([candidateId, shiftId])
+  @@map("answer_sheets")
+  @@schema("scoring_svc")
+}
+
+model ReviewQueue {
+  id                String    @id @db.Uuid
+  sheetId           String    @unique @map("sheet_id") @db.Uuid
+  candidateId       String    @map("candidate_id") @db.Uuid
+  shiftId           String    @map("shift_id")
+  s3Key             String    @map("s3_key")
+  reason            String
+  status            String    @default("OPEN")
+  resolvedResponses Json?     @map("resolved_responses")
+  resolvedBy        String?   @map("resolved_by")
+  resolvedAt        DateTime? @map("resolved_at") @db.Timestamptz
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  sheet AnswerSheet @relation(fields: [sheetId], references: [id])
+
+  @@map("review_queue")
+  @@schema("scoring_svc")
+}
+
+model AnswerKey {
+  id        String   @id @db.Uuid
+  shiftId   String   @map("shift_id")
+  version   Int
+  keyType   String   @map("key_type")
+  answers   Json
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@unique([shiftId, version])
+  @@map("answer_keys")
+  @@schema("scoring_svc")
+}
+
+model NormalisationRun {
+  id          String   @id @db.Uuid
+  version     Int      @unique
+  shiftStats  Json     @map("shift_stats")
+  overallMean Float    @map("overall_mean")
+  overallStd  Float    @map("overall_std")
+  reason      String
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("normalisation_runs")
+  @@schema("scoring_svc")
+}
+
+model Score {
+  id                   String   @id @db.Uuid
+  candidateId          String   @map("candidate_id") @db.Uuid
+  shiftId              String   @map("shift_id")
+  sheetId              String   @map("sheet_id") @db.Uuid
+  answerKeyVersion     Int      @map("answer_key_version")
+  rawMarks             Float    @map("raw_marks")
+  correctCount         Int      @map("correct_count")
+  wrongCount           Int      @map("wrong_count")
+  blankCount           Int      @map("blank_count")
+  normalisationVersion Int      @default(0) @map("normalisation_version")
+  normalisedMarks      Float?   @map("normalised_marks")
+  scoreTrace           Json     @default("{}") @map("score_trace")
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt            DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  sheet AnswerSheet @relation(fields: [sheetId], references: [id])
+
+  @@unique([candidateId, shiftId])
+  @@map("scores")
+  @@schema("scoring_svc")
+}
+
+model PublicationState {
+  id                   String    @id @db.Uuid
+  revisionNumber       Int       @unique @map("revision_number")
+  status               String
+  publishAt            DateTime  @map("publish_at") @db.Timestamptz
+  publishedAt          DateTime? @map("published_at") @db.Timestamptz
+  reason               String
+  normalisationVersion Int       @map("normalisation_version")
+  createdAt            DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("publication_state")
+  @@schema("scoring_svc")
+}
+
+model MeritList {
+  id              String   @id @db.Uuid
+  revisionNumber  Int      @map("revision_number")
+  candidateId     String   @map("candidate_id") @db.Uuid
+  rank            Int
+  normalisedMarks Float    @map("normalised_marks")
+  wrongCount      Int      @map("wrong_count")
+  dob             DateTime @db.Date
+  departmentId    String?  @map("department_id")
+  postName        String?  @map("post_name")
+  status          String   @default("SELECTED")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@unique([revisionNumber, candidateId])
+  @@map("merit_list")
+  @@schema("scoring_svc")
+}
+
+model MeritHistory {
+  id             String   @id @db.Uuid
+  revisionNumber Int      @map("revision_number")
+  snapshot       Json
+  reason         String
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("merit_history")
+  @@schema("scoring_svc")
+}
+
+// ==================== NOTIFICATION SERVICE (notif_svc) ====================
+
+model NotifOutboxEvent {
+  id            String    @id @db.Uuid
+  eventType     String    @map("event_type")
+  version       Int       @default(1)
+  correlationId String    @map("correlation_id")
+  payload       Json
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  publishedAt   DateTime? @map("published_at") @db.Timestamptz
+
+  @@map("outbox_events")
+  @@schema("notif_svc")
+}
+
+model NotifProcessedEvent {
+  eventId      String   @map("event_id") @db.Uuid
+  consumerName String   @map("consumer_name")
+  processedAt  DateTime @default(now()) @map("processed_at") @db.Timestamptz
+
+  @@id([eventId, consumerName])
+  @@map("processed_events")
+  @@schema("notif_svc")
+}
+
+model CandidateContact {
+  candidateId String @id @map("candidate_id") @db.Uuid
+  name        String
+  email       String
+  phone       String
+
+  @@map("candidate_contacts")
+  @@schema("notif_svc")
+}
+
+model Notification {
+  id          String   @id @db.Uuid
+  candidateId String   @map("candidate_id") @db.Uuid
+  eventKey    String   @map("event_key")
+  channel     String
+  status      String
+  vendorMsgId String?  @map("vendor_msg_id")
+  payload     Json
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@unique([candidateId, eventKey, channel])
+  @@map("notifications")
+  @@schema("notif_svc")
+}
+
+model Department {
+  id         String  @id
+  name       String
+  webhookUrl String  @map("webhook_url")
+  isActive   Boolean @default(true) @map("is_active")
+
+  deliveries DepartmentDelivery[]
+
+  @@map("departments")
+  @@schema("notif_svc")
+}
+
+model DepartmentDelivery {
+  id             String    @id @db.Uuid
+  departmentId   String    @map("department_id")
+  revisionNumber Int       @map("revision_number")
+  eventId        String    @map("event_id") @db.Uuid
+  payload        Json
+  signature      String
+  status         String    @default("PENDING")
+  attempts       Int       @default(0)
+  lastError      String?   @map("last_error")
+  deliveredAt    DateTime? @map("delivered_at") @db.Timestamptz
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  department Department @relation(fields: [departmentId], references: [id])
+
+  @@unique([departmentId, revisionNumber, eventId])
+  @@map("department_deliveries")
+  @@schema("notif_svc")
+}
+
+// ==================== READ MODEL SERVICE (read_svc) ====================
+
+model ReadProcessedEvent {
+  eventId      String   @map("event_id") @db.Uuid
+  consumerName String   @map("consumer_name")
+  processedAt  DateTime @default(now()) @map("processed_at") @db.Timestamptz
+
+  @@id([eventId, consumerName])
+  @@map("processed_events")
+  @@schema("read_svc")
+}
+
+model AdmitCardView {
+  candidateId   String   @id @map("candidate_id") @db.Uuid
+  rollNumber    String   @map("roll_number")
+  candidateName String   @map("candidate_name")
+  photoKey      String   @map("photo_key")
+  status        String
+  centreId      String?  @map("centre_id")
+  centreName    String?  @map("centre_name")
+  shiftId       String?  @map("shift_id")
+  shiftName     String?  @map("shift_name")
+  seatNumber    Int?     @map("seat_number")
+  qrToken       String?  @map("qr_token")
+  pdfS3Key      String?  @map("pdf_s3_key")
+  version       Int      @default(0)
+  updatedAt     DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@map("admit_card_views")
+  @@schema("read_svc")
+}
+
+model QrRegistry {
+  qrToken       String   @id @map("qr_token")
+  candidateId   String   @map("candidate_id") @db.Uuid
+  type          String
+  isValid       Boolean  @default(true) @map("is_valid")
+  invalidReason String?  @map("invalid_reason")
+  metadata      Json     @default("{}")
+  updatedAt     DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@map("qr_registry")
+  @@schema("read_svc")
+}
+
+model ResultView {
+  candidateId          String   @map("candidate_id") @db.Uuid
+  revisionNumber       Int      @map("revision_number")
+  rollNumber           String   @map("roll_number")
+  candidateName        String   @map("candidate_name")
+  shiftId              String   @map("shift_id")
+  rawMarks             Float    @map("raw_marks")
+  normalisedMarks      Float    @map("normalised_marks")
+  rank                 Int
+  wrongCount           Int      @map("wrong_count")
+  answerKeyVersion     Int      @map("answer_key_version")
+  normalisationVersion Int      @map("normalisation_version")
+  reason               String
+  scoreTrace           Json     @default("{}") @map("score_trace")
+  departmentId         String?  @map("department_id")
+  postName             String?  @map("post_name")
+  selectionStatus      String   @map("selection_status")
+  publishAt            DateTime @map("publish_at") @db.Timestamptz
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@id([candidateId, revisionNumber])
+  @@map("result_views")
+  @@schema("read_svc")
+}
+
+model PublicationMeta {
+  id             Int       @id @default(1)
+  latestRevision Int       @default(0) @map("latest_revision")
+  publishAt      DateTime? @map("publish_at") @db.Timestamptz
+  updatedAt      DateTime  @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@map("publication_meta")
+  @@schema("read_svc")
+}

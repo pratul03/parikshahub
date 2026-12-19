@@ -5,7 +5,7 @@ import {
   config,
   correlationMiddleware,
   createLogger,
-  getPgPool,
+  getPrisma,
   insertOutboxEvent,
   startOutboxRelay,
   putObject,
@@ -21,7 +21,7 @@ import {
 const SERVICE_NAME = 'application-service';
 const PORT = Number(process.env.PORT || 4001);
 const logger = createLogger(SERVICE_NAME);
-const pool = getPgPool();
+const prisma = getPrisma();
 
 const app = express();
 app.use(cors());
@@ -88,54 +88,49 @@ app.post('/candidates', async (req, res) => {
 
   const now = await getVirtualNow();
   const feeStatus = feeWaiver ? 'WAIVED' : 'PENDING';
-  const client = await pool.connect();
 
   try {
-    await client.query('BEGIN');
-    const result = await client.query(
-      `INSERT INTO app_svc.candidates (
-        id, roll_number, name, email, phone, dob, photo_key, photo_version,
-        pref_district_1, pref_district_2, pref_district_3,
-        needs_ground_floor, needs_scribe, fee_waiver, fee_status, applied_at
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,$11,$12,$13,$14,$15)
-      RETURNING *`,
-      [
-        candidateId,
-        roll,
-        name,
-        email,
-        phone,
-        dob,
-        photoKey,
-        prefDistrict1,
-        prefDistrict2,
-        prefDistrict3,
-        Boolean(needsGroundFloor),
-        Boolean(needsScribe),
-        Boolean(feeWaiver),
-        feeStatus,
-        now,
-      ]
-    );
+    const candidate = await prisma.$transaction(async (tx) => {
+      const created = await tx.candidate.create({
+        data: {
+          id: candidateId,
+          rollNumber: roll,
+          name,
+          email,
+          phone,
+          dob: new Date(dob),
+          photoKey,
+          photoVersion: 1,
+          prefDistrict1,
+          prefDistrict2,
+          prefDistrict3,
+          needsGroundFloor: Boolean(needsGroundFloor),
+          needsScribe: Boolean(needsScribe),
+          feeWaiver: Boolean(feeWaiver),
+          feeStatus,
+          appliedAt: now,
+        },
+      });
 
-    const candidate = result.rows[0];
-    await insertOutboxEvent(client, 'app_svc', SERVICE_NAME, 'CandidateRegistered', {
-      candidateId: candidate.id,
-      rollNumber: candidate.roll_number,
-      name: candidate.name,
-      email: candidate.email,
-      phone: candidate.phone,
-      dob: candidate.dob,
-      photoKey: candidate.photo_key,
-      photoVersion: candidate.photo_version,
-      prefDistricts: [candidate.pref_district_1, candidate.pref_district_2, candidate.pref_district_3],
-      needsGroundFloor: candidate.needs_ground_floor,
-      needsScribe: candidate.needs_scribe,
-      feeStatus: candidate.fee_status,
-      appliedAt: candidate.applied_at,
+      await insertOutboxEvent(tx, 'app_svc', SERVICE_NAME, 'CandidateRegistered', {
+        candidateId: created.id,
+        rollNumber: created.rollNumber,
+        name: created.name,
+        email: created.email,
+        phone: created.phone,
+        dob: created.dob.toISOString().slice(0, 10),
+        photoKey: created.photoKey,
+        photoVersion: created.photoVersion,
+        prefDistricts: [created.prefDistrict1, created.prefDistrict2, created.prefDistrict3],
+        needsGroundFloor: created.needsGroundFloor,
+        needsScribe: created.needsScribe,
+        feeStatus: created.feeStatus,
+        appliedAt: created.appliedAt.toISOString(),
+      });
+
+      return created;
     });
 
-    await client.query('COMMIT');
     await recordTraceStep(getCorrelationId(), {
       service: SERVICE_NAME,
       action: 'CANDIDATE_REGISTERED',
@@ -143,11 +138,7 @@ app.post('/candidates', async (req, res) => {
     });
     res.status(201).json(candidate);
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
-    const msg = err instanceof Error ? err.message : String(err);
-    res.status(400).json({ error: msg });
-  } finally {
-    client.release();
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 
@@ -158,20 +149,21 @@ app.get('/candidates', async (req, res) => {
   }
   const limit = Math.min(Number(req.query.limit || 50), 500);
   const offset = Number(req.query.offset || 0);
-  const result = await pool.query(
-    `SELECT * FROM app_svc.candidates ORDER BY applied_at ASC LIMIT $1 OFFSET $2`,
-    [limit, offset]
-  );
-  res.json({ candidates: result.rows, count: result.rowCount });
+  const candidates = await prisma.candidate.findMany({
+    orderBy: { appliedAt: 'asc' },
+    take: limit,
+    skip: offset,
+  });
+  res.json({ candidates, count: candidates.length });
 });
 
 app.get('/candidates/:id', async (req, res) => {
   if (!checkCandidateAccess(req, req.params.id)) {
     return res.status(403).json({ error: 'Forbidden: cannot access another candidate details' });
   }
-  const result = await pool.query(`SELECT * FROM app_svc.candidates WHERE id = $1`, [req.params.id]);
-  if (result.rowCount === 0) return res.status(404).json({ error: 'Candidate not found' });
-  res.json(result.rows[0]);
+  const candidate = await prisma.candidate.findUnique({ where: { id: req.params.id } });
+  if (!candidate) return res.status(404).json({ error: 'Candidate not found' });
+  res.json(candidate);
 });
 
 app.put('/candidates/:id/photo', async (req, res) => {
@@ -179,77 +171,72 @@ app.put('/candidates/:id/photo', async (req, res) => {
     return res.status(403).json({ error: 'Forbidden' });
   }
   const { photoData = `updated-photo-${Date.now()}` } = req.body;
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const cur = await client.query(`SELECT * FROM app_svc.candidates WHERE id = $1 FOR UPDATE`, [req.params.id]);
-    if (cur.rowCount === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'Candidate not found' });
-    }
-    const nextVersion = cur.rows[0].photo_version + 1;
-    const photoKey = `photos/${req.params.id}-v${nextVersion}.png`;
-    await putObject(photoKey, Buffer.from(photoData, 'utf-8'), 'image/png');
+    const updated = await prisma.$transaction(async (tx) => {
+      const cur = await tx.candidate.findUnique({ where: { id: req.params.id } });
+      if (!cur) return null;
 
-    const updated = await client.query(
-      `UPDATE app_svc.candidates SET photo_key = $1, photo_version = $2 WHERE id = $3 RETURNING *`,
-      [photoKey, nextVersion, req.params.id]
-    );
+      const nextVersion = cur.photoVersion + 1;
+      const photoKey = `photos/${req.params.id}-v${nextVersion}.png`;
+      await putObject(photoKey, Buffer.from(photoData, 'utf-8'), 'image/png');
 
-    await insertOutboxEvent(client, 'app_svc', SERVICE_NAME, 'CandidatePhotoUpdated', {
-      candidateId: req.params.id,
-      photoKey,
-      photoVersion: nextVersion,
-      priority: true,
+      const upd = await tx.candidate.update({
+        where: { id: req.params.id },
+        data: { photoKey, photoVersion: nextVersion },
+      });
+
+      await insertOutboxEvent(tx, 'app_svc', SERVICE_NAME, 'CandidatePhotoUpdated', {
+        candidateId: req.params.id,
+        photoKey,
+        photoVersion: nextVersion,
+        priority: true,
+      });
+
+      return upd;
     });
 
-    await client.query('COMMIT');
-    res.json(updated.rows[0]);
+    if (!updated) return res.status(404).json({ error: 'Candidate not found' });
+    res.json(updated);
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
   }
 });
 
 app.post('/payments/initiate', async (req, res) => {
   const { candidateId, idempotencyKey } = req.body as { candidateId: string; idempotencyKey?: string };
   const idemKey = idempotencyKey || `exam-fee-${candidateId}`;
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const cand = await client.query(`SELECT * FROM app_svc.candidates WHERE id = $1 FOR UPDATE`, [candidateId]);
-    if (cand.rowCount === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'Candidate not found' });
-    }
-    if (cand.rows[0].fee_status === 'PAID' || cand.rows[0].fee_status === 'WAIVED') {
-      await client.query('COMMIT');
-      return res.json({ status: cand.rows[0].fee_status, message: 'Fee already settled' });
-    }
+    const result = await prisma.$transaction(async (tx) => {
+      const cand = await tx.candidate.findUnique({ where: { id: candidateId } });
+      if (!cand) return { notFound: true as const };
+      if (cand.feeStatus === 'PAID' || cand.feeStatus === 'WAIVED') {
+        return { settled: true as const, status: cand.feeStatus };
+      }
 
-    const existing = await client.query(`SELECT * FROM app_svc.payments WHERE idempotency_key = $1`, [idemKey]);
-    if ((existing.rowCount ?? 0) > 0) {
-      await client.query('COMMIT');
-      return res.json(existing.rows[0]);
-    }
+      const existing = await tx.payment.findUnique({ where: { idempotencyKey: idemKey } });
+      if (existing) return { payment: existing, created: false };
 
-    const paymentId = randomUUID();
-    const inserted = await client.query(
-      `INSERT INTO app_svc.payments (id, candidate_id, idempotency_key, amount_paise, status)
-       VALUES ($1, $2, $3, 50000, 'INITIATED') RETURNING *`,
-      [paymentId, candidateId, idemKey]
-    );
-    await client.query('COMMIT');
+      const created = await tx.payment.create({
+        data: {
+          id: randomUUID(),
+          candidateId,
+          idempotencyKey: idemKey,
+          amountPaise: 50000,
+          status: 'INITIATED',
+        },
+      });
+      return { payment: created, created: true };
+    });
 
-    // Trigger simulator if requested
-    if (req.body.triggerSimulator) {
+    if ('notFound' in result) return res.status(404).json({ error: 'Candidate not found' });
+    if ('settled' in result) return res.json({ status: result.status, message: 'Fee already settled' });
+
+    if (result.created && req.body.triggerSimulator) {
       fetch(`${config.services.simulators}/payment-gateway/pay`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-correlation-id': getCorrelationId() },
         body: JSON.stringify({
-          paymentId,
+          paymentId: result.payment.id,
           candidateId,
           amountPaise: 50000,
           callbackUrl: `${config.services.application}/payments/callback`,
@@ -257,12 +244,9 @@ app.post('/payments/initiate', async (req, res) => {
       }).catch((e) => logger.warn('Simulator call failed', { error: String(e) }));
     }
 
-    res.status(201).json(inserted.rows[0]);
+    res.status(result.created ? 201 : 200).json(result.payment);
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
   }
 });
 
@@ -274,57 +258,59 @@ app.post('/payments/callback', async (req, res) => {
     status: 'SUCCESS' | 'FAILED';
   };
 
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const candRes = await client.query(`SELECT * FROM app_svc.candidates WHERE id = $1 FOR UPDATE`, [candidateId]);
-    if (candRes.rowCount === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'Candidate not found' });
-    }
+    const found = await prisma.$transaction(async (tx) => {
+      const cand = await tx.candidate.findUnique({ where: { id: candidateId } });
+      if (!cand) return false;
 
-    await client.query(
-      `UPDATE app_svc.payments
-       SET status = $1, gateway_txn_id = COALESCE(gateway_txn_id, $2), updated_at = NOW()
-       WHERE id = $3 AND status != 'SUCCESS'`,
-      [status, gatewayTxnId, paymentId]
-    );
-
-    if (status === 'SUCCESS') {
-      // Invariant 1: UNIQUE (entry_type, reference_id) prevents charging more than once
-      const ledgerInsert = await client.query(
-        `INSERT INTO app_svc.ledger_entries (id, candidate_id, entry_type, reference_id, amount_paise)
-         VALUES ($1, $2, 'EXAM_FEE', $3, 50000)
-         ON CONFLICT (entry_type, reference_id) DO NOTHING
-         RETURNING id`,
-        [randomUUID(), candidateId, candidateId]
-      );
-
-      if ((ledgerInsert.rowCount ?? 0) > 0) {
-        await client.query(`UPDATE app_svc.candidates SET fee_status = 'PAID' WHERE id = $1`, [candidateId]);
-        await insertOutboxEvent(client, 'app_svc', SERVICE_NAME, 'FeePaid', {
-          candidateId,
-          paymentId,
+      // Guard against out-of-order FAILED callback overwriting SUCCESS
+      await tx.payment.updateMany({
+        where: { id: paymentId, status: { not: 'SUCCESS' } },
+        data: {
+          status,
           gatewayTxnId,
-          amountPaise: 50000,
-        });
-      }
-    }
+          updatedAt: new Date(),
+        },
+      });
 
-    await client.query('COMMIT');
+      if (status === 'SUCCESS') {
+        // Invariant 1: UNIQUE (entryType, referenceId) prevents double charging
+        const ledger = await tx.ledgerEntry.createMany({
+          data: [
+            {
+              id: randomUUID(),
+              candidateId,
+              entryType: 'EXAM_FEE',
+              referenceId: candidateId,
+              amountPaise: 50000,
+            },
+          ],
+          skipDuplicates: true,
+        });
+
+        if (ledger.count > 0) {
+          await tx.candidate.update({ where: { id: candidateId }, data: { feeStatus: 'PAID' } });
+          await insertOutboxEvent(tx, 'app_svc', SERVICE_NAME, 'FeePaid', {
+            candidateId,
+            paymentId,
+            gatewayTxnId,
+            amountPaise: 50000,
+          });
+        }
+      }
+      return true;
+    });
+
+    if (!found) return res.status(404).json({ error: 'Candidate not found' });
     res.json({ ok: true, idempotent: true, status });
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
   }
 });
 
 app.post('/payments/:paymentId/reconcile', async (req, res) => {
-  const payRes = await pool.query(`SELECT * FROM app_svc.payments WHERE id = $1`, [req.params.paymentId]);
-  if (payRes.rowCount === 0) return res.status(404).json({ error: 'Payment not found' });
-  const payment = payRes.rows[0];
+  const payment = await prisma.payment.findUnique({ where: { id: req.params.paymentId } });
+  if (!payment) return res.status(404).json({ error: 'Payment not found' });
 
   const gwRes = await fetch(`${config.services.simulators}/payment-gateway/status/${payment.id}`);
   if (!gwRes.ok) return res.status(502).json({ error: 'Gateway status query failed' });
@@ -336,7 +322,7 @@ app.post('/payments/:paymentId/reconcile', async (req, res) => {
       headers: { 'Content-Type': 'application/json', 'x-correlation-id': getCorrelationId() },
       body: JSON.stringify({
         paymentId: payment.id,
-        candidateId: payment.candidate_id,
+        candidateId: payment.candidateId,
         gatewayTxnId: gwData.gatewayTxnId || `reconciled-${payment.id}`,
         status: 'SUCCESS',
       }),
@@ -350,85 +336,92 @@ app.post('/payments/:paymentId/reconcile', async (req, res) => {
 app.post('/objections', async (req, res) => {
   const { candidateId, shiftId, questionNo, proposedAnswer, reason } = req.body;
   const objectionId = randomUUID();
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const inserted = await client.query(
-      `INSERT INTO app_svc.objections (id, candidate_id, shift_id, question_no, proposed_answer, reason, payment_status)
-       VALUES ($1, $2, $3, $4, $5, $6, 'PAID')
-       ON CONFLICT (candidate_id, shift_id, question_no) DO UPDATE SET reason = EXCLUDED.reason
-       RETURNING *`,
-      [objectionId, candidateId, shiftId, questionNo, proposedAnswer, reason]
-    );
-    const obj = inserted.rows[0];
+    const obj = await prisma.$transaction(async (tx) => {
+      const upserted = await tx.objection.upsert({
+        where: { candidateId_shiftId_questionNo: { candidateId, shiftId, questionNo } },
+        update: { reason },
+        create: {
+          id: objectionId,
+          candidateId,
+          shiftId,
+          questionNo,
+          proposedAnswer,
+          reason,
+          paymentStatus: 'PAID',
+        },
+      });
 
-    await client.query(
-      `INSERT INTO app_svc.ledger_entries (id, candidate_id, entry_type, reference_id, amount_paise)
-       VALUES ($1, $2, 'OBJECTION_FEE', $3, 10000)
-       ON CONFLICT (entry_type, reference_id) DO NOTHING`,
-      [randomUUID(), candidateId, obj.id]
-    );
+      await tx.ledgerEntry.createMany({
+        data: [
+          {
+            id: randomUUID(),
+            candidateId,
+            entryType: 'OBJECTION_FEE',
+            referenceId: upserted.id,
+            amountPaise: 10000,
+          },
+        ],
+        skipDuplicates: true,
+      });
 
-    await insertOutboxEvent(client, 'app_svc', SERVICE_NAME, 'ObjectionFiled', {
-      objectionId: obj.id,
-      candidateId,
-      shiftId,
-      questionNo,
-      proposedAnswer,
+      await insertOutboxEvent(tx, 'app_svc', SERVICE_NAME, 'ObjectionFiled', {
+        objectionId: upserted.id,
+        candidateId,
+        shiftId,
+        questionNo,
+        proposedAnswer,
+      });
+
+      return upserted;
     });
-
-    await client.query('COMMIT');
     res.status(201).json(obj);
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
   }
 });
 
 app.post('/objections/:id/resolve', async (req, res) => {
   const { status } = req.body as { status: 'UPHELD' | 'REJECTED' };
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const objRes = await client.query(`SELECT * FROM app_svc.objections WHERE id = $1 FOR UPDATE`, [req.params.id]);
-    if (objRes.rowCount === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'Objection not found' });
-    }
-    const obj = objRes.rows[0];
+    const updated = await prisma.$transaction(async (tx) => {
+      const obj = await tx.objection.findUnique({ where: { id: req.params.id } });
+      if (!obj) return null;
 
-    let refundStatus = obj.refund_status;
-    if (status === 'UPHELD') {
-      const refIns = await client.query(
-        `INSERT INTO app_svc.ledger_entries (id, candidate_id, entry_type, reference_id, amount_paise)
-         VALUES ($1, $2, 'OBJECTION_REFUND', $3, -10000)
-         ON CONFLICT (entry_type, reference_id) DO NOTHING
-         RETURNING id`,
-        [randomUUID(), obj.candidate_id, obj.id]
-      );
-      if ((refIns.rowCount ?? 0) > 0) {
-        refundStatus = 'REFUNDED';
-        await insertOutboxEvent(client, 'app_svc', SERVICE_NAME, 'ObjectionUpheld', {
-          objectionId: obj.id,
-          candidateId: obj.candidate_id,
-          refundAmountPaise: 10000,
+      let refundStatus = obj.refundStatus;
+      if (status === 'UPHELD') {
+        const refIns = await tx.ledgerEntry.createMany({
+          data: [
+            {
+              id: randomUUID(),
+              candidateId: obj.candidateId,
+              entryType: 'OBJECTION_REFUND',
+              referenceId: obj.id,
+              amountPaise: -10000,
+            },
+          ],
+          skipDuplicates: true,
         });
+        if (refIns.count > 0) {
+          refundStatus = 'REFUNDED';
+          await insertOutboxEvent(tx, 'app_svc', SERVICE_NAME, 'ObjectionUpheld', {
+            objectionId: obj.id,
+            candidateId: obj.candidateId,
+            refundAmountPaise: 10000,
+          });
+        }
       }
-    }
 
-    const updated = await client.query(
-      `UPDATE app_svc.objections SET status = $1, refund_status = $2, resolved_at = NOW() WHERE id = $3 RETURNING *`,
-      [status, refundStatus, obj.id]
-    );
-    await client.query('COMMIT');
-    res.json(updated.rows[0]);
+      return tx.objection.update({
+        where: { id: obj.id },
+        data: { status, refundStatus, resolvedAt: new Date() },
+      });
+    });
+
+    if (!updated) return res.status(404).json({ error: 'Objection not found' });
+    res.json(updated);
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
   }
 });
 
@@ -436,16 +429,19 @@ app.get('/candidates/:id/ledger', async (req, res) => {
   if (!checkCandidateAccess(req, req.params.id)) {
     return res.status(403).json({ error: 'Forbidden' });
   }
-  const rows = await pool.query(
-    `SELECT * FROM app_svc.ledger_entries WHERE candidate_id = $1 ORDER BY created_at ASC`,
-    [req.params.id]
-  );
-  res.json({ entries: rows.rows });
+  const entries = await prisma.ledgerEntry.findMany({
+    where: { candidateId: req.params.id },
+    orderBy: { createdAt: 'asc' },
+  });
+  res.json({ entries });
 });
 
 app.get('/objections', async (_req, res) => {
-  const rows = await pool.query(`SELECT * FROM app_svc.objections ORDER BY created_at DESC LIMIT 200`);
-  res.json({ objections: rows.rows });
+  const objections = await prisma.objection.findMany({
+    orderBy: { createdAt: 'desc' },
+    take: 200,
+  });
+  res.json({ objections });
 });
 
 async function start() {

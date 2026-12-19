@@ -2,47 +2,19 @@ import { randomUUID } from 'node:crypto';
 import {
   createLogger,
   createManagedWorker,
-  getPgPool,
+  getPrisma,
+  Prisma,
   insertOutboxEvent,
   createQueue,
   enqueueJob,
   QUEUES,
 } from '@parikshahub/shared';
+import { scoreSheetResponses } from './scoring-math.js';
 
 const SERVICE_NAME = 'scoring-worker';
 const logger = createLogger(SERVICE_NAME);
-const pool = getPgPool();
+const prisma = getPrisma();
 const scoringQueue = createQueue(QUEUES.SCORING);
-
-export function scoreSheetResponses(
-  responses: Record<string, string>,
-  answerKey: Record<string, string[]>
-) {
-  let rawMarks = 0;
-  let correctCount = 0;
-  let wrongCount = 0;
-  let blankCount = 0;
-
-  for (const [qNo, accepted] of Object.entries(answerKey)) {
-    if (accepted.includes('DROPPED')) {
-      rawMarks += 1;
-      correctCount += 1;
-      continue;
-    }
-    const resp = responses[qNo];
-    if (!resp || resp === '') {
-      blankCount += 1;
-    } else if (accepted.includes(resp)) {
-      rawMarks += 1;
-      correctCount += 1;
-    } else {
-      rawMarks -= 0.25;
-      wrongCount += 1;
-    }
-  }
-
-  return { rawMarks, correctCount, wrongCount, blankCount };
-}
 
 async function start() {
   // 1. Scan Ingestion Worker (handles corrupt poison-pill & unreadable sheets + absent checks)
@@ -57,72 +29,68 @@ async function start() {
     SERVICE_NAME,
     async (job) => {
       const { sheetId, candidateId, shiftId, isCorrupt, isUnreadable } = job.data;
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
 
+      const outcome = await prisma.$transaction(async (tx) => {
         if (isCorrupt) {
-          await client.query(
-            `UPDATE scoring_svc.answer_sheets SET status = 'CORRUPT', flag_reason = 'CORRUPT_IMAGE', updated_at = NOW() WHERE id = $1`,
-            [sheetId]
-          );
-          await insertOutboxEvent(client, 'scoring_svc', SERVICE_NAME, 'CorruptSheetDetected', {
+          await tx.answerSheet.update({
+            where: { id: sheetId },
+            data: { status: 'CORRUPT', flagReason: 'CORRUPT_IMAGE', updatedAt: new Date() },
+          });
+          await insertOutboxEvent(tx, 'scoring_svc', SERVICE_NAME, 'CorruptSheetDetected', {
             sheetId,
             candidateId,
             shiftId,
             reason: 'Corrupt image header/checksum',
           });
-          await client.query('COMMIT');
-          // Poison pill handled cleanly without blocking queue behind it (Scenario 16)
-          return { status: 'CORRUPT' };
+          return { status: 'CORRUPT' as const };
         }
 
-        const attRes = await client.query<{ status: string }>(
-          `SELECT status FROM scoring_svc.attendance WHERE candidate_id = $1 AND shift_id = $2`,
-          [candidateId, shiftId]
-        );
-        if ((attRes.rowCount ?? 0) > 0 && attRes.rows[0].status === 'ABSENT') {
-          await client.query(
-            `UPDATE scoring_svc.answer_sheets SET status = 'FLAGGED_ABSENT', flag_reason = 'CANDIDATE_MARKED_ABSENT', updated_at = NOW() WHERE id = $1`,
-            [sheetId]
-          );
-          await client.query('COMMIT');
-          return { status: 'FLAGGED_ABSENT' };
+        const att = await tx.attendance.findUnique({
+          where: { candidateId_shiftId: { candidateId, shiftId } },
+        });
+        if (att && att.status === 'ABSENT') {
+          await tx.answerSheet.update({
+            where: { id: sheetId },
+            data: { status: 'FLAGGED_ABSENT', flagReason: 'CANDIDATE_MARKED_ABSENT', updatedAt: new Date() },
+          });
+          return { status: 'FLAGGED_ABSENT' as const };
         }
 
         if (isUnreadable) {
-          const sheetRes = await client.query<{ s3_key: string }>(
-            `SELECT s3_key FROM scoring_svc.answer_sheets WHERE id = $1`,
-            [sheetId]
-          );
-          await client.query(
-            `UPDATE scoring_svc.answer_sheets SET status = 'NEEDS_REVIEW', flag_reason = 'UNREADABLE_OMR', updated_at = NOW() WHERE id = $1`,
-            [sheetId]
-          );
-          await client.query(
-            `INSERT INTO scoring_svc.review_queue (id, sheet_id, candidate_id, shift_id, s3_key, reason)
-             VALUES ($1, $2, $3, $4, $5, 'Machine OMR confidence below threshold')
-             ON CONFLICT (sheet_id) DO NOTHING`,
-            [randomUUID(), sheetId, candidateId, shiftId, sheetRes.rows[0]?.s3_key || '']
-          );
-          await client.query('COMMIT');
-          return { status: 'NEEDS_REVIEW' };
+          const sheet = await tx.answerSheet.findUnique({ where: { id: sheetId } });
+          await tx.answerSheet.update({
+            where: { id: sheetId },
+            data: { status: 'NEEDS_REVIEW', flagReason: 'UNREADABLE_OMR', updatedAt: new Date() },
+          });
+          await tx.reviewQueue.createMany({
+            data: [
+              {
+                id: randomUUID(),
+                sheetId,
+                candidateId,
+                shiftId,
+                s3Key: sheet?.s3Key || '',
+                reason: 'Machine OMR confidence below threshold',
+              },
+            ],
+            skipDuplicates: true,
+          });
+          return { status: 'NEEDS_REVIEW' as const };
         }
 
-        await client.query('COMMIT');
+        return { status: 'QUEUED_FOR_SCORING' as const };
+      });
+
+      if (outcome.status === 'QUEUED_FOR_SCORING') {
         await enqueueJob(
           scoringQueue,
           'score-sheet',
           { sheetId, candidateId, shiftId },
           { jobId: `score-initial-${sheetId}` }
         );
-        return { status: 'QUEUED_FOR_SCORING' };
-      } catch (err) {
-        await client.query('ROLLBACK');
-        throw err;
-      } finally {
-        client.release();
       }
+
+      return outcome;
     },
     { concurrency: 10, stalledInterval: 2000 }
   );
@@ -133,48 +101,28 @@ async function start() {
     SERVICE_NAME,
     async (job) => {
       const { sheetId, candidateId, shiftId, answerKeyVersion } = job.data;
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
 
-        const sheetRes = await client.query<{
-          id: string;
-          status: string;
-          raw_responses: Record<string, string>;
-        }>(`SELECT id, status, raw_responses FROM scoring_svc.answer_sheets WHERE id = $1 FOR UPDATE`, [sheetId]);
-
-        if (sheetRes.rowCount === 0) {
-          await client.query('COMMIT');
-          return { skipped: true };
-        }
-        const sheet = sheetRes.rows[0];
+      return prisma.$transaction(async (tx) => {
+        const sheet = await tx.answerSheet.findUnique({ where: { id: sheetId } });
+        if (!sheet) return { skipped: true };
         if (sheet.status === 'FLAGGED_ABSENT' || sheet.status === 'CORRUPT' || sheet.status === 'NEEDS_REVIEW') {
-          await client.query('COMMIT');
           return { skipped: true, reason: sheet.status };
         }
 
-        const keyRes = answerKeyVersion
-          ? await client.query<{ version: number; answers: Record<string, string[]> }>(
-              `SELECT version, answers FROM scoring_svc.answer_keys WHERE shift_id = $1 AND version = $2`,
-              [shiftId, answerKeyVersion]
-            )
-          : await client.query<{ version: number; answers: Record<string, string[]> }>(
-              `SELECT version, answers FROM scoring_svc.answer_keys WHERE shift_id = $1 AND is_active = TRUE ORDER BY version DESC LIMIT 1`,
-              [shiftId]
-            );
+        const key = answerKeyVersion
+          ? await tx.answerKey.findUnique({ where: { shiftId_version: { shiftId, version: answerKeyVersion } } })
+          : await tx.answerKey.findFirst({ where: { shiftId, isActive: true }, orderBy: { version: 'desc' } });
 
-        if (keyRes.rowCount === 0) {
-          await client.query('COMMIT');
-          return { skipped: true, reason: 'NO_ANSWER_KEY' };
-        }
+        if (!key) return { skipped: true, reason: 'NO_ANSWER_KEY' };
 
-        const key = keyRes.rows[0];
-        const calc = scoreSheetResponses(sheet.raw_responses || {}, key.answers);
-
-        const prevScoreRes = await client.query<{ raw_marks: number; answer_key_version: number }>(
-          `SELECT raw_marks, answer_key_version FROM scoring_svc.scores WHERE candidate_id = $1 AND shift_id = $2`,
-          [candidateId, shiftId]
+        const calc = scoreSheetResponses(
+          (sheet.rawResponses as Record<string, string>) || {},
+          key.answers as Record<string, string[]>
         );
+
+        const prevScore = await tx.score.findUnique({
+          where: { candidateId_shiftId: { candidateId, shiftId } },
+        });
 
         const trace: Record<string, unknown> = {
           answerKeyVersion: key.version,
@@ -184,51 +132,44 @@ async function start() {
           wrongCount: calc.wrongCount,
           blankCount: calc.blankCount,
         };
-        if ((prevScoreRes.rowCount ?? 0) > 0 && prevScoreRes.rows[0].answer_key_version !== key.version) {
-          trace.previousRawMarks = prevScoreRes.rows[0].raw_marks;
-          trace.previousKeyVersion = prevScoreRes.rows[0].answer_key_version;
-          trace.delta = Math.round((calc.rawMarks - prevScoreRes.rows[0].raw_marks) * 100) / 100;
+        if (prevScore && prevScore.answerKeyVersion !== key.version) {
+          trace.previousRawMarks = prevScore.rawMarks;
+          trace.previousKeyVersion = prevScore.answerKeyVersion;
+          trace.delta = Math.round((calc.rawMarks - prevScore.rawMarks) * 100) / 100;
         }
 
-        await client.query(
-          `INSERT INTO scoring_svc.scores (
-             id, candidate_id, shift_id, sheet_id, answer_key_version,
-             raw_marks, correct_count, wrong_count, blank_count, score_trace
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-           ON CONFLICT (candidate_id, shift_id) DO UPDATE SET
-             answer_key_version = EXCLUDED.answer_key_version,
-             raw_marks = EXCLUDED.raw_marks,
-             correct_count = EXCLUDED.correct_count,
-             wrong_count = EXCLUDED.wrong_count,
-             blank_count = EXCLUDED.blank_count,
-             score_trace = EXCLUDED.score_trace,
-             updated_at = NOW()`,
-          [
-            randomUUID(),
+        await tx.score.upsert({
+          where: { candidateId_shiftId: { candidateId, shiftId } },
+          update: {
+            answerKeyVersion: key.version,
+            rawMarks: calc.rawMarks,
+            correctCount: calc.correctCount,
+            wrongCount: calc.wrongCount,
+            blankCount: calc.blankCount,
+            scoreTrace: trace as Prisma.InputJsonValue,
+            updatedAt: new Date(),
+          },
+          create: {
+            id: randomUUID(),
             candidateId,
             shiftId,
             sheetId,
-            key.version,
-            calc.rawMarks,
-            calc.correctCount,
-            calc.wrongCount,
-            calc.blankCount,
-            JSON.stringify(trace),
-          ]
-        );
+            answerKeyVersion: key.version,
+            rawMarks: calc.rawMarks,
+            correctCount: calc.correctCount,
+            wrongCount: calc.wrongCount,
+            blankCount: calc.blankCount,
+            scoreTrace: trace as Prisma.InputJsonValue,
+          },
+        });
 
-        await client.query(`UPDATE scoring_svc.answer_sheets SET status = 'SCORED', updated_at = NOW() WHERE id = $1`, [
-          sheetId,
-        ]);
+        await tx.answerSheet.update({
+          where: { id: sheetId },
+          data: { status: 'SCORED', updatedAt: new Date() },
+        });
 
-        await client.query('COMMIT');
         return { ok: true, candidateId, rawMarks: calc.rawMarks, keyVersion: key.version };
-      } catch (err) {
-        await client.query('ROLLBACK');
-        throw err;
-      } finally {
-        client.release();
-      }
+      });
     },
     { concurrency: 10, stalledInterval: 2000 }
   );

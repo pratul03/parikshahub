@@ -1,11 +1,11 @@
 import express from 'express';
 import cors from 'cors';
 import { randomUUID } from 'node:crypto';
-import type { PoolClient } from 'pg';
 import {
   correlationMiddleware,
   createLogger,
-  getPgPool,
+  getPrisma,
+  Prisma,
   insertOutboxEvent,
   startOutboxRelay,
   startStreamConsumer,
@@ -22,7 +22,7 @@ import {
 const SERVICE_NAME = 'scoring-service';
 const PORT = Number(process.env.PORT || 4003);
 const logger = createLogger(SERVICE_NAME);
-const pool = getPgPool();
+const prisma = getPrisma();
 const scanIngestQueue = createQueue(QUEUES.SCAN_INGEST);
 const scoringQueue = createQueue(QUEUES.SCORING);
 
@@ -42,19 +42,20 @@ app.post('/scans/batches/init', async (req, res) => {
     batchChecksum: string;
     totalSheets: number;
   };
-  const existing = await pool.query(`SELECT * FROM scoring_svc.scan_batches WHERE batch_checksum = $1`, [
-    batchChecksum,
-  ]);
-  if ((existing.rowCount ?? 0) > 0) {
-    return res.json({ ...existing.rows[0], deduplicated: true });
+  const existing = await prisma.scanBatch.findUnique({ where: { batchChecksum } });
+  if (existing) {
+    return res.json({ ...existing, deduplicated: true });
   }
-  const id = randomUUID();
-  const inserted = await pool.query(
-    `INSERT INTO scoring_svc.scan_batches (id, hub_id, batch_checksum, total_sheets)
-     VALUES ($1, $2, $3, $4) RETURNING *`,
-    [id, hubId, batchChecksum, totalSheets]
-  );
-  res.status(201).json({ ...inserted.rows[0], deduplicated: false });
+  const created = await prisma.scanBatch.create({
+    data: {
+      id: randomUUID(),
+      hubId,
+      batchChecksum,
+      totalSheets,
+      uploadedChunks: [],
+    },
+  });
+  res.status(201).json({ ...created, deduplicated: false });
 });
 
 app.post('/scans/batches/:batchId/chunk', async (req, res) => {
@@ -71,10 +72,10 @@ app.post('/scans/batches/:batchId/chunk', async (req, res) => {
     }>;
   };
 
-  const batchRes = await pool.query(`SELECT * FROM scoring_svc.scan_batches WHERE id = $1`, [batchId]);
-  if (batchRes.rowCount === 0) return res.status(404).json({ error: 'Batch not found' });
+  const batch = await prisma.scanBatch.findUnique({ where: { id: batchId } });
+  if (!batch) return res.status(404).json({ error: 'Batch not found' });
 
-  const uploadedChunks: number[] = batchRes.rows[0].uploaded_chunks || [];
+  const uploadedChunks = (batch.uploadedChunks as number[]) || [];
   if (uploadedChunks.includes(chunkIndex)) {
     return res.json({ ok: true, chunkIndex, deduplicated: true, enqueued: 0 });
   }
@@ -85,43 +86,53 @@ app.post('/scans/batches/:batchId/chunk', async (req, res) => {
     await putObject(s3Key, JSON.stringify(s), 'application/json');
 
     const sheetId = randomUUID();
-    const ins = await pool.query<{ id: string }>(
-      `INSERT INTO scoring_svc.answer_sheets (
-         id, candidate_id, shift_id, batch_id, s3_key, image_checksum, raw_responses, status
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'PENDING')
-       ON CONFLICT (candidate_id, shift_id) DO NOTHING
-       RETURNING id`,
-      [sheetId, s.candidateId, s.shiftId, batchId, s3Key, s.imageChecksum, JSON.stringify(s.responses || {})]
-    );
+    const inserted = await prisma.answerSheet.createMany({
+      data: [
+        {
+          id: sheetId,
+          candidateId: s.candidateId,
+          shiftId: s.shiftId,
+          batchId,
+          s3Key,
+          imageChecksum: s.imageChecksum,
+          rawResponses: (s.responses || {}) as Prisma.InputJsonValue,
+          status: 'PENDING',
+        },
+      ],
+      skipDuplicates: true,
+    });
 
-    if ((ins.rowCount ?? 0) > 0) {
+    if (inserted.count > 0) {
       await enqueueJob(
         scanIngestQueue,
         'ingest-sheet',
         {
-          sheetId: ins.rows[0].id,
+          sheetId,
           candidateId: s.candidateId,
           shiftId: s.shiftId,
           isCorrupt: Boolean(s.isCorrupt),
           isUnreadable: Boolean(s.isUnreadable),
         },
-        { jobId: `ingest-${ins.rows[0].id}` }
+        { jobId: `ingest-${sheetId}` }
       );
       enqueued++;
     }
   }
 
   const nextChunks = [...uploadedChunks, chunkIndex].sort((a, b) => a - b);
-  await pool.query(`UPDATE scoring_svc.scan_batches SET uploaded_chunks = $1 WHERE id = $2`, [
-    JSON.stringify(nextChunks),
-    batchId,
-  ]);
+  await prisma.scanBatch.update({
+    where: { id: batchId },
+    data: { uploadedChunks: nextChunks },
+  });
 
   res.json({ ok: true, chunkIndex, enqueued });
 });
 
 app.post('/scans/batches/:batchId/complete', async (req, res) => {
-  await pool.query(`UPDATE scoring_svc.scan_batches SET status = 'COMPLETE' WHERE id = $1`, [req.params.batchId]);
+  await prisma.scanBatch.update({
+    where: { id: req.params.batchId },
+    data: { status: 'COMPLETE' },
+  });
   res.json({ ok: true });
 });
 
@@ -137,57 +148,56 @@ app.post('/attendance/sync', async (req, res) => {
     }>;
   };
 
-  const client = await pool.connect();
-  let flaggedCount = 0;
   try {
-    await client.query('BEGIN');
-    for (const r of records) {
-      await client.query(
-        `INSERT INTO scoring_svc.attendance (candidate_id, shift_id, centre_id, status, recorded_at)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (candidate_id, shift_id) DO UPDATE SET
-           status = EXCLUDED.status,
-           recorded_at = EXCLUDED.recorded_at,
-           synced_at = NOW()`,
-        [r.candidateId, r.shiftId, r.centreId, r.status, r.recordedAt]
-      );
-
-      if (r.status === 'ABSENT') {
-        const flagged = await client.query<{ id: string }>(
-          `UPDATE scoring_svc.answer_sheets
-           SET status = 'FLAGGED_ABSENT', flag_reason = 'CANDIDATE_MARKED_ABSENT', updated_at = NOW()
-           WHERE candidate_id = $1 AND shift_id = $2 AND status != 'FLAGGED_ABSENT'
-           RETURNING id`,
-          [r.candidateId, r.shiftId]
-        );
-        if ((flagged.rowCount ?? 0) > 0) {
-          flaggedCount++;
-          await client.query(`DELETE FROM scoring_svc.scores WHERE candidate_id = $1 AND shift_id = $2`, [
-            r.candidateId,
-            r.shiftId,
-          ]);
-          await insertOutboxEvent(client, 'scoring_svc', SERVICE_NAME, 'AbsentSheetFlagged', {
+    const flaggedCount = await prisma.$transaction(async (tx) => {
+      let flagged = 0;
+      for (const r of records) {
+        await tx.attendance.upsert({
+          where: { candidateId_shiftId: { candidateId: r.candidateId, shiftId: r.shiftId } },
+          update: { status: r.status, recordedAt: new Date(r.recordedAt), syncedAt: new Date() },
+          create: {
             candidateId: r.candidateId,
             shiftId: r.shiftId,
-            sheetId: flagged.rows[0].id,
+            centreId: r.centreId,
+            status: r.status,
+            recordedAt: new Date(r.recordedAt),
+          },
+        });
+
+        if (r.status === 'ABSENT') {
+          const sheet = await tx.answerSheet.findUnique({
+            where: { candidateId_shiftId: { candidateId: r.candidateId, shiftId: r.shiftId } },
           });
+          if (sheet && sheet.status !== 'FLAGGED_ABSENT') {
+            await tx.answerSheet.update({
+              where: { id: sheet.id },
+              data: { status: 'FLAGGED_ABSENT', flagReason: 'CANDIDATE_MARKED_ABSENT', updatedAt: new Date() },
+            });
+            flagged++;
+            await tx.score.deleteMany({
+              where: { candidateId: r.candidateId, shiftId: r.shiftId },
+            });
+            await insertOutboxEvent(tx, 'scoring_svc', SERVICE_NAME, 'AbsentSheetFlagged', {
+              candidateId: r.candidateId,
+              shiftId: r.shiftId,
+              sheetId: sheet.id,
+            });
+          }
         }
       }
-    }
-    await client.query('COMMIT');
+      return flagged;
+    });
+
     res.json({ ok: true, synced: records.length, flaggedCount });
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
   }
 });
 
 // ==================== HUMAN REVIEW QUEUE (Scenario 8) ====================
 app.get('/review-queue', async (_req, res) => {
-  const rows = await pool.query(`SELECT * FROM scoring_svc.review_queue ORDER BY created_at ASC`);
-  res.json({ items: rows.rows });
+  const items = await prisma.reviewQueue.findMany({ orderBy: { createdAt: 'asc' } });
+  res.json({ items });
 });
 
 app.post('/review-queue/:id/resolve', async (req, res) => {
@@ -195,41 +205,44 @@ app.post('/review-queue/:id/resolve', async (req, res) => {
     responses: Record<string, string>;
     resolvedBy?: string;
   };
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const rq = await client.query<{ sheet_id: string; candidate_id: string; shift_id: string }>(
-      `UPDATE scoring_svc.review_queue
-       SET status = 'RESOLVED', resolved_responses = $1, resolved_by = $2, resolved_at = NOW()
-       WHERE id = $3 AND status = 'OPEN'
-       RETURNING sheet_id, candidate_id, shift_id`,
-      [JSON.stringify(responses), resolvedBy, req.params.id]
-    );
-    if (rq.rowCount === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'Review item not found or already resolved' });
-    }
-    const { sheet_id, candidate_id, shift_id } = rq.rows[0];
-    await client.query(
-      `UPDATE scoring_svc.answer_sheets
-       SET raw_responses = $1, status = 'PENDING', updated_at = NOW()
-       WHERE id = $2`,
-      [JSON.stringify(responses), sheet_id]
-    );
-    await client.query('COMMIT');
+    const resolved = await prisma.$transaction(async (tx) => {
+      const rq = await tx.reviewQueue.findUnique({ where: { id: req.params.id } });
+      if (!rq || rq.status !== 'OPEN') return null;
 
-    await enqueueJob(scoringQueue, 'score-sheet', {
-      sheetId: sheet_id,
-      candidateId: candidate_id,
-      shiftId: shift_id,
+      await tx.reviewQueue.update({
+        where: { id: rq.id },
+        data: {
+          status: 'RESOLVED',
+          resolvedResponses: responses as Prisma.InputJsonValue,
+          resolvedBy,
+          resolvedAt: new Date(),
+        },
+      });
+
+      await tx.answerSheet.update({
+        where: { id: rq.sheetId },
+        data: {
+          rawResponses: responses as Prisma.InputJsonValue,
+          status: 'PENDING',
+          updatedAt: new Date(),
+        },
+      });
+
+      return rq;
     });
 
-    res.json({ ok: true, sheetId: sheet_id });
+    if (!resolved) return res.status(404).json({ error: 'Review item not found or already resolved' });
+
+    await enqueueJob(scoringQueue, 'score-sheet', {
+      sheetId: resolved.sheetId,
+      candidateId: resolved.candidateId,
+      shiftId: resolved.shiftId,
+    });
+
+    res.json({ ok: true, sheetId: resolved.sheetId });
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
   }
 });
 
@@ -242,51 +255,50 @@ app.post('/answer-keys', async (req, res) => {
     answers: Record<string, string[]>;
   };
 
-  const client = await pool.connect();
-  let sheetsToScore: Array<{ id: string; candidate_id: string; shift_id: string }> = [];
   try {
-    await client.query('BEGIN');
-    await client.query(`UPDATE scoring_svc.answer_keys SET is_active = FALSE WHERE shift_id = $1`, [shiftId]);
-    await client.query(
-      `INSERT INTO scoring_svc.answer_keys (id, shift_id, version, key_type, answers, is_active)
-       VALUES ($1, $2, $3, $4, $5, TRUE)
-       ON CONFLICT (shift_id, version) DO UPDATE SET answers = EXCLUDED.answers, is_active = TRUE`,
-      [randomUUID(), shiftId, version, keyType, JSON.stringify(answers)]
-    );
+    const sheetsToScore = await prisma.$transaction(async (tx) => {
+      await tx.answerKey.updateMany({ where: { shiftId }, data: { isActive: false } });
+      await tx.answerKey.upsert({
+        where: { shiftId_version: { shiftId, version } },
+        update: { answers: answers as Prisma.InputJsonValue, isActive: true },
+        create: {
+          id: randomUUID(),
+          shiftId,
+          version,
+          keyType,
+          answers: answers as Prisma.InputJsonValue,
+          isActive: true,
+        },
+      });
 
-    const sheetsRes = await client.query<{ id: string; candidate_id: string; shift_id: string }>(
-      `SELECT id, candidate_id, shift_id
-       FROM scoring_svc.answer_sheets
-       WHERE shift_id = $1 AND status IN ('PENDING', 'SCORED')`,
-      [shiftId]
-    );
-    sheetsToScore = sheetsRes.rows;
-    await client.query('COMMIT');
+      return tx.answerSheet.findMany({
+        where: { shiftId, status: { in: ['PENDING', 'SCORED'] } },
+        select: { id: true, candidateId: true, shiftId: true },
+      });
+    });
+
+    for (const s of sheetsToScore) {
+      await enqueueJob(
+        scoringQueue,
+        'score-sheet',
+        { sheetId: s.id, candidateId: s.candidateId, shiftId: s.shiftId, answerKeyVersion: version },
+        { jobId: `score-${s.id}-k${version}` }
+      );
+    }
+
+    res.status(201).json({ ok: true, shiftId, version, keyType, enqueuedForScoring: sheetsToScore.length });
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
-    return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
-
-  for (const s of sheetsToScore) {
-    await enqueueJob(
-      scoringQueue,
-      'score-sheet',
-      { sheetId: s.id, candidateId: s.candidate_id, shiftId: s.shift_id, answerKeyVersion: version },
-      { jobId: `score-${s.id}-k${version}` }
-    );
-  }
-
-  res.status(201).json({ ok: true, shiftId, version, keyType, enqueuedForScoring: sheetsToScore.length });
 });
 
 app.get('/scores/stats', async (_req, res) => {
-  const sheetStats = await pool.query(
-    `SELECT status, COUNT(*)::int AS count FROM scoring_svc.answer_sheets GROUP BY status`
-  );
-  const scoredCount = await pool.query(`SELECT COUNT(*)::int AS count FROM scoring_svc.scores`);
-  res.json({ sheets: sheetStats.rows, scoredCount: scoredCount.rows[0]?.count || 0 });
+  const sheets = await prisma.answerSheet.groupBy({ by: ['status'], _count: { _all: true } });
+  const scoredCount = await prisma.score.count();
+  res.json({
+    sheets: sheets.map((s) => ({ status: s.status, count: s._count._all })),
+    scoredCount,
+  });
 });
 
 // ==================== NORMALISATION ====================
@@ -296,77 +308,72 @@ app.post('/normalisation/run', async (req, res) => {
     shiftBiasCorrection?: Record<string, number>;
   };
 
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const scoresRes = await client.query<{
-      id: string;
-      candidate_id: string;
-      shift_id: string;
-      raw_marks: number;
-    }>(`SELECT id, candidate_id, shift_id, raw_marks FROM scoring_svc.scores`);
+    const result = await prisma.$transaction(async (tx) => {
+      const scores = await tx.score.findMany({
+        select: { id: true, candidateId: true, shiftId: true, rawMarks: true },
+      });
+      if (scores.length === 0) return null;
 
-    if (scoresRes.rowCount === 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'No scores available to normalise' });
-    }
-
-    const byShift = new Map<string, number[]>();
-    const allMarks: number[] = [];
-    for (const row of scoresRes.rows) {
-      const adjusted = row.raw_marks + (shiftBiasCorrection[row.shift_id] || 0);
-      if (!byShift.has(row.shift_id)) byShift.set(row.shift_id, []);
-      byShift.get(row.shift_id)!.push(adjusted);
-      allMarks.push(adjusted);
-    }
-
-    const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
-    const std = (arr: number[], m: number) =>
-      Math.sqrt(arr.reduce((acc, v) => acc + (v - m) ** 2, 0) / arr.length);
-
-    const overallMean = mean(allMarks);
-    const overallStd = std(allMarks, overallMean);
-
-    const shiftStats: Record<string, { mean: number; std: number; count: number }> = {};
-    for (const [shiftId, marks] of byShift.entries()) {
-      const m = mean(marks);
-      shiftStats[shiftId] = { mean: m, std: std(marks, m), count: marks.length };
-    }
-
-    const verRes = await client.query<{ max_v: number }>(
-      `SELECT COALESCE(MAX(version), 0) AS max_v FROM scoring_svc.normalisation_runs`
-    );
-    const nextVersion = (verRes.rows[0]?.max_v || 0) + 1;
-
-    await client.query(
-      `INSERT INTO scoring_svc.normalisation_runs (id, version, shift_stats, overall_mean, overall_std, reason)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [randomUUID(), nextVersion, JSON.stringify(shiftStats), overallMean, overallStd, reason]
-    );
-
-    for (const row of scoresRes.rows) {
-      const st = shiftStats[row.shift_id];
-      const adjustedRaw = row.raw_marks + (shiftBiasCorrection[row.shift_id] || 0);
-      let norm = overallMean;
-      if (st.std > 0 && overallStd > 0) {
-        norm = ((adjustedRaw - st.mean) / st.std) * overallStd + overallMean;
-      } else if (st.std === 0) {
-        norm = overallMean + (adjustedRaw - st.mean);
+      const byShift = new Map<string, number[]>();
+      const allMarks: number[] = [];
+      for (const row of scores) {
+        const adjusted = row.rawMarks + (shiftBiasCorrection[row.shiftId] || 0);
+        if (!byShift.has(row.shiftId)) byShift.set(row.shiftId, []);
+        byShift.get(row.shiftId)!.push(adjusted);
+        allMarks.push(adjusted);
       }
-      const rounded = Math.round(norm * 100) / 100;
-      await client.query(
-        `UPDATE scoring_svc.scores SET normalisation_version = $1, normalised_marks = $2, updated_at = NOW() WHERE id = $3`,
-        [nextVersion, rounded, row.id]
-      );
-    }
 
-    await client.query('COMMIT');
-    res.json({ ok: true, normalisationVersion: nextVersion, overallMean, overallStd, shiftStats });
+      const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
+      const std = (arr: number[], m: number) =>
+        Math.sqrt(arr.reduce((acc, v) => acc + (v - m) ** 2, 0) / arr.length);
+
+      const overallMean = mean(allMarks);
+      const overallStd = std(allMarks, overallMean);
+
+      const shiftStats: Record<string, { mean: number; std: number; count: number }> = {};
+      for (const [shiftId, marks] of byShift.entries()) {
+        const m = mean(marks);
+        shiftStats[shiftId] = { mean: m, std: std(marks, m), count: marks.length };
+      }
+
+      const maxVer = await tx.normalisationRun.aggregate({ _max: { version: true } });
+      const nextVersion = (maxVer._max.version || 0) + 1;
+
+      await tx.normalisationRun.create({
+        data: {
+          id: randomUUID(),
+          version: nextVersion,
+          shiftStats: shiftStats as Prisma.InputJsonValue,
+          overallMean,
+          overallStd,
+          reason,
+        },
+      });
+
+      for (const row of scores) {
+        const st = shiftStats[row.shiftId];
+        const adjustedRaw = row.rawMarks + (shiftBiasCorrection[row.shiftId] || 0);
+        let norm = overallMean;
+        if (st.std > 0 && overallStd > 0) {
+          norm = ((adjustedRaw - st.mean) / st.std) * overallStd + overallMean;
+        } else if (st.std === 0) {
+          norm = overallMean + (adjustedRaw - st.mean);
+        }
+        const rounded = Math.round(norm * 100) / 100;
+        await tx.score.update({
+          where: { id: row.id },
+          data: { normalisationVersion: nextVersion, normalisedMarks: rounded, updatedAt: new Date() },
+        });
+      }
+
+      return { normalisationVersion: nextVersion, overallMean, overallStd, shiftStats };
+    });
+
+    if (!result) return res.status(400).json({ error: 'No scores available to normalise' });
+    res.json({ ok: true, ...result });
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
   }
 });
 
@@ -379,89 +386,95 @@ const DEPARTMENTS = [
 ];
 
 async function computeAndPersistMerit(
-  client: PoolClient,
+  tx: Prisma.TransactionClient,
   revisionNumber: number,
   reason: string,
   publishAt: Date,
   normalisationVersion: number
 ) {
-  const ranked = await client.query<{
-    candidate_id: string;
-    roll_number: string;
-    name: string;
-    dob: string;
-    shift_id: string;
-    raw_marks: number;
-    normalised_marks: number;
-    wrong_count: number;
-    answer_key_version: number;
-    normalisation_version: number;
-    score_trace: Record<string, unknown>;
-  }>(
-    `SELECT s.candidate_id, ci.roll_number, ci.name, ci.dob, s.shift_id,
-            s.raw_marks, s.normalised_marks, s.wrong_count,
-            s.answer_key_version, s.normalisation_version, s.score_trace
-     FROM scoring_svc.scores s
-     JOIN scoring_svc.candidate_info ci ON ci.candidate_id = s.candidate_id
-     ORDER BY s.normalised_marks DESC, s.wrong_count ASC, ci.dob ASC, s.candidate_id ASC`
-  );
+  const scores = await tx.score.findMany();
+  const cands = await tx.candidateInfo.findMany({
+    where: { candidateId: { in: scores.map((s) => s.candidateId) } },
+  });
+  const candMap = new Map(cands.map((c) => [c.candidateId, c]));
 
-  // Select top 50% (or at least 1) for posts
-  const selectionCutoff = Math.max(1, Math.ceil(ranked.rows.length * 0.5));
+  const ranked = scores
+    .map((s) => {
+      const ci = candMap.get(s.candidateId);
+      return {
+        candidateId: s.candidateId,
+        rollNumber: ci?.rollNumber || s.candidateId,
+        name: ci?.name || 'Candidate',
+        dob: ci?.dob || new Date('1995-01-01'),
+        shiftId: s.shiftId,
+        rawMarks: s.rawMarks,
+        normalisedMarks: s.normalisedMarks ?? 0,
+        wrongCount: s.wrongCount,
+        answerKeyVersion: s.answerKeyVersion,
+        normalisationVersion: s.normalisationVersion,
+        scoreTrace: s.scoreTrace as Record<string, unknown>,
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.normalisedMarks - a.normalisedMarks ||
+        a.wrongCount - b.wrongCount ||
+        a.dob.getTime() - b.dob.getTime() ||
+        a.candidateId.localeCompare(b.candidateId)
+    );
+
+  const selectionCutoff = Math.max(1, Math.ceil(ranked.length * 0.5));
   const snapshot: Array<Record<string, unknown>> = [];
   const deptSelections = new Map<string, Array<{ candidateId: string; rank: number; postName: string }>>();
 
-  for (let i = 0; i < ranked.rows.length; i++) {
-    const r = ranked.rows[i];
+  for (let i = 0; i < ranked.length; i++) {
+    const r = ranked[i];
     const rank = i + 1;
     const isSelected = rank <= selectionCutoff;
     const dept = isSelected ? DEPARTMENTS[i % DEPARTMENTS.length] : null;
     const selectionStatus = isSelected ? 'SELECTED' : 'WAITLISTED';
 
-    await client.query(
-      `INSERT INTO scoring_svc.merit_list (
-         id, revision_number, candidate_id, rank, normalised_marks, wrong_count, dob, department_id, post_name, status
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-      [
-        randomUUID(),
+    await tx.meritList.create({
+      data: {
+        id: randomUUID(),
         revisionNumber,
-        r.candidate_id,
+        candidateId: r.candidateId,
         rank,
-        r.normalised_marks,
-        r.wrong_count,
-        r.dob,
-        dept?.id || null,
-        dept?.post || null,
-        selectionStatus,
-      ]
-    );
+        normalisedMarks: r.normalisedMarks,
+        wrongCount: r.wrongCount,
+        dob: r.dob,
+        departmentId: dept?.id || null,
+        postName: dept?.post || null,
+        status: selectionStatus,
+      },
+    });
 
     const rowData = {
-      candidateId: r.candidate_id,
-      rollNumber: r.roll_number,
+      candidateId: r.candidateId,
+      rollNumber: r.rollNumber,
       candidateName: r.name,
-      shiftId: r.shift_id,
-      rawMarks: r.raw_marks,
-      normalisedMarks: r.normalised_marks,
+      shiftId: r.shiftId,
+      rawMarks: r.rawMarks,
+      normalisedMarks: r.normalisedMarks,
       rank,
-      wrongCount: r.wrong_count,
-      answerKeyVersion: r.answer_key_version,
-      normalisationVersion: r.normalisation_version,
-      scoreTrace: r.score_trace,
+      wrongCount: r.wrongCount,
+      answerKeyVersion: r.answerKeyVersion,
+      normalisationVersion: r.normalisationVersion,
+      scoreTrace: r.scoreTrace,
       departmentId: dept?.id || null,
       postName: dept?.post || null,
       selectionStatus,
-      dob: r.dob,
+      dob: r.dob.toISOString().slice(0, 10),
     };
     snapshot.push(rowData);
 
     if (dept) {
       if (!deptSelections.has(dept.id)) deptSelections.set(dept.id, []);
-      deptSelections.get(dept.id)!.push({ candidateId: r.candidate_id, rank, postName: dept.post });
+      deptSelections.get(dept.id)!.push({ candidateId: r.candidateId, rank, postName: dept.post });
     }
 
     await insertOutboxEvent(
-      client,
+      tx,
       'scoring_svc',
       SERVICE_NAME,
       'ResultPublished',
@@ -476,14 +489,17 @@ async function computeAndPersistMerit(
     );
   }
 
-  await client.query(
-    `INSERT INTO scoring_svc.merit_history (id, revision_number, snapshot, reason)
-     VALUES ($1, $2, $3, $4)`,
-    [randomUUID(), revisionNumber, JSON.stringify(snapshot), reason]
-  );
+  await tx.meritHistory.create({
+    data: {
+      id: randomUUID(),
+      revisionNumber,
+      snapshot: snapshot as Prisma.InputJsonValue,
+      reason,
+    },
+  });
 
   for (const [deptId, selected] of deptSelections.entries()) {
-    await insertOutboxEvent(client, 'scoring_svc', SERVICE_NAME, 'DepartmentSelectionUpdated', {
+    await insertOutboxEvent(tx, 'scoring_svc', SERVICE_NAME, 'DepartmentSelectionUpdated', {
       departmentId: deptId,
       revisionNumber,
       reason,
@@ -491,7 +507,7 @@ async function computeAndPersistMerit(
     });
   }
 
-  return { totalRanked: ranked.rows.length, selectedCount: selectionCutoff, normalisationVersion };
+  return { totalRanked: ranked.length, selectedCount: selectionCutoff, normalisationVersion };
 }
 
 app.post('/results/publish', async (req, res) => {
@@ -500,128 +516,119 @@ app.post('/results/publish', async (req, res) => {
     reason?: string;
   };
 
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    // Invariant 6: Publication gate checks no PENDING or NEEDS_REVIEW sheets remain
-    const pendingRes = await client.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM scoring_svc.answer_sheets WHERE status IN ('PENDING', 'NEEDS_REVIEW')`
-    );
-    if ((pendingRes.rows[0]?.cnt || 0) > 0) {
-      await client.query('ROLLBACK');
-      return res.status(409).json({
-        error: 'Publication blocked: unscored or human-review sheets remain',
-        remainingCount: pendingRes.rows[0].cnt,
-      });
-    }
-
-    const normRes = await client.query<{ max_v: number }>(
-      `SELECT COALESCE(MAX(version), 0) AS max_v FROM scoring_svc.normalisation_runs`
-    );
-    const normVer = normRes.rows[0]?.max_v || 0;
-    if (normVer === 0) {
-      await client.query('ROLLBACK');
-      return res.status(409).json({ error: 'Publication blocked: normalisation has not been run' });
-    }
-
-    const revRes = await client.query<{ max_r: number }>(
-      `SELECT COALESCE(MAX(revision_number), 0) AS max_r FROM scoring_svc.publication_state`
-    );
-    const nextRevision = (revRes.rows[0]?.max_r || 0) + 1;
     const targetPublishAt = publishAt ? new Date(publishAt) : await getVirtualNow();
 
-    await client.query(
-      `INSERT INTO scoring_svc.publication_state (id, revision_number, status, publish_at, published_at, reason, normalisation_version)
-       VALUES ($1, $2, 'PUBLISHED', $3, NOW(), $4, $5)`,
-      [randomUUID(), nextRevision, targetPublishAt, reason, normVer]
-    );
+    const outcome = await prisma.$transaction(async (tx) => {
+      // Invariant 6: Publication gate checks no PENDING or NEEDS_REVIEW sheets remain
+      const remainingCount = await tx.answerSheet.count({
+        where: { status: { in: ['PENDING', 'NEEDS_REVIEW'] } },
+      });
+      if (remainingCount > 0) {
+        return { blocked: 409 as const, error: 'Publication blocked: unscored or human-review sheets remain', remainingCount };
+      }
 
-    const summary = await computeAndPersistMerit(client, nextRevision, reason, targetPublishAt, normVer);
-    await client.query('COMMIT');
-    res.json({ ok: true, revisionNumber: nextRevision, publishAt: targetPublishAt.toISOString(), ...summary });
+      const normAgg = await tx.normalisationRun.aggregate({ _max: { version: true } });
+      const normVer = normAgg._max.version || 0;
+      if (normVer === 0) {
+        return { blocked: 409 as const, error: 'Publication blocked: normalisation has not been run' };
+      }
+
+      const revAgg = await tx.publicationState.aggregate({ _max: { revisionNumber: true } });
+      const nextRevision = (revAgg._max.revisionNumber || 0) + 1;
+
+      await tx.publicationState.create({
+        data: {
+          id: randomUUID(),
+          revisionNumber: nextRevision,
+          status: 'PUBLISHED',
+          publishAt: targetPublishAt,
+          publishedAt: new Date(),
+          reason,
+          normalisationVersion: normVer,
+        },
+      });
+
+      const summary = await computeAndPersistMerit(tx, nextRevision, reason, targetPublishAt, normVer);
+      return { blocked: null, revisionNumber: nextRevision, publishAt: targetPublishAt.toISOString(), ...summary };
+    });
+
+    if (outcome.blocked) {
+      return res.status(outcome.blocked).json({ error: outcome.error, remainingCount: outcome.remainingCount });
+    }
+    res.json({ ok: true, ...outcome });
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
   }
 });
 
 app.get('/merit', async (req, res) => {
   const rev = req.query.revision ? Number(req.query.revision) : null;
-  const rows = rev
-    ? await pool.query(`SELECT * FROM scoring_svc.merit_list WHERE revision_number = $1 ORDER BY rank ASC`, [rev])
-    : await pool.query(
-        `SELECT * FROM scoring_svc.merit_list
-         WHERE revision_number = (SELECT COALESCE(MAX(revision_number), 0) FROM scoring_svc.merit_list)
-         ORDER BY rank ASC`
-      );
-  res.json({ meritList: rows.rows });
+  let targetRev = rev;
+  if (!targetRev) {
+    const agg = await prisma.meritList.aggregate({ _max: { revisionNumber: true } });
+    targetRev = agg._max.revisionNumber || 0;
+  }
+  const meritList = await prisma.meritList.findMany({
+    where: { revisionNumber: targetRev },
+    orderBy: { rank: 'asc' },
+  });
+  res.json({ meritList });
 });
 
 // Scenario 18: Rebuild merit list from system's own history
 app.post('/merit/rebuild', async (_req, res) => {
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    await client.query(`DELETE FROM scoring_svc.merit_list`);
-    const hist = await client.query<{
-      revision_number: number;
-      snapshot: Array<{
-        candidateId: string;
-        rank: number;
-        normalisedMarks: number;
-        wrongCount: number;
-        dob: string;
-        departmentId: string | null;
-        postName: string | null;
-        selectionStatus: string;
-      }>;
-    }>(`SELECT revision_number, snapshot FROM scoring_svc.merit_history ORDER BY revision_number ASC`);
+    const restoredRows = await prisma.$transaction(async (tx) => {
+      await tx.meritList.deleteMany();
+      const hist = await tx.meritHistory.findMany({ orderBy: { revisionNumber: 'asc' } });
 
-    let restored = 0;
-    for (const h of hist.rows) {
-      for (const item of h.snapshot) {
-        await client.query(
-          `INSERT INTO scoring_svc.merit_list (
-             id, revision_number, candidate_id, rank, normalised_marks, wrong_count, dob, department_id, post_name, status
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-          [
-            randomUUID(),
-            h.revision_number,
-            item.candidateId,
-            item.rank,
-            item.normalisedMarks,
-            item.wrongCount,
-            item.dob,
-            item.departmentId,
-            item.postName,
-            item.selectionStatus,
-          ]
-        );
-        restored++;
+      let restored = 0;
+      for (const h of hist) {
+        const snapshot = h.snapshot as Array<{
+          candidateId: string;
+          rank: number;
+          normalisedMarks: number;
+          wrongCount: number;
+          dob: string;
+          departmentId: string | null;
+          postName: string | null;
+          selectionStatus: string;
+        }>;
+        for (const item of snapshot) {
+          await tx.meritList.create({
+            data: {
+              id: randomUUID(),
+              revisionNumber: h.revisionNumber,
+              candidateId: item.candidateId,
+              rank: item.rank,
+              normalisedMarks: item.normalisedMarks,
+              wrongCount: item.wrongCount,
+              dob: new Date(item.dob),
+              departmentId: item.departmentId,
+              postName: item.postName,
+              status: item.selectionStatus,
+            },
+          });
+          restored++;
+        }
       }
-    }
-    await client.query('COMMIT');
-    res.json({ ok: true, restoredRows: restored });
+      return restored;
+    });
+    res.json({ ok: true, restoredRows });
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
   }
 });
 
 async function handleDomainEvent(envelope: EventEnvelope) {
-  await withIdempotentEvent('scoring_svc', envelope.eventId, SERVICE_NAME, async (client) => {
+  await withIdempotentEvent('scoring_svc', envelope.eventId, SERVICE_NAME, async (tx) => {
     if (envelope.eventType === 'CandidateRegistered') {
       const p = envelope.payload as { candidateId: string; rollNumber: string; name: string; dob: string };
-      await client.query(
-        `INSERT INTO scoring_svc.candidate_info (candidate_id, roll_number, name, dob)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (candidate_id) DO NOTHING`,
-        [p.candidateId, p.rollNumber, p.name, p.dob]
-      );
+      await tx.candidateInfo.createMany({
+        data: [{ candidateId: p.candidateId, rollNumber: p.rollNumber, name: p.name, dob: new Date(p.dob) }],
+        skipDuplicates: true,
+      });
     }
   });
 }

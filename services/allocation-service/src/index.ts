@@ -1,11 +1,11 @@
 import express from 'express';
 import cors from 'cors';
 import { randomUUID } from 'node:crypto';
-import type { PoolClient } from 'pg';
 import {
   correlationMiddleware,
   createLogger,
-  getPgPool,
+  getPrisma,
+  Prisma,
   insertOutboxEvent,
   startOutboxRelay,
   startStreamConsumer,
@@ -20,7 +20,7 @@ import {
 const SERVICE_NAME = 'allocation-service';
 const PORT = Number(process.env.PORT || 4002);
 const logger = createLogger(SERVICE_NAME);
-const pool = getPgPool();
+const prisma = getPrisma();
 const admitCardQueue = createQueue(QUEUES.ADMIT_CARD);
 
 const app = express();
@@ -38,98 +38,95 @@ app.post('/centres', async (req, res) => {
     shifts: Array<{ id: string; name: string; examDate: string; startTime: string }>;
   };
 
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    for (const s of shifts || []) {
-      await client.query(
-        `INSERT INTO alloc_svc.shifts (id, name, exam_date, start_time)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name`,
-        [s.id, s.name, s.examDate, s.startTime]
-      );
-    }
-    const allShifts = await client.query<{ id: string }>(`SELECT id FROM alloc_svc.shifts ORDER BY id ASC`);
-    for (const c of centres || []) {
-      await client.query(
-        `INSERT INTO alloc_svc.centres (id, district, name, total_seats, ground_floor_seats)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (id) DO UPDATE SET total_seats = EXCLUDED.total_seats, ground_floor_seats = EXCLUDED.ground_floor_seats`,
-        [c.id, c.district, c.name, c.totalSeats, c.groundFloorSeats]
-      );
-      for (const sh of allShifts.rows) {
-        await client.query(
-          `INSERT INTO alloc_svc.centre_shift_occupancy (centre_id, shift_id, total_capacity, ground_floor_capacity)
-           VALUES ($1, $2, $3, $4)
-           ON CONFLICT (centre_id, shift_id) DO NOTHING`,
-          [c.id, sh.id, c.totalSeats, c.groundFloorSeats]
-        );
+    await prisma.$transaction(async (tx) => {
+      for (const s of shifts || []) {
+        await tx.shift.upsert({
+          where: { id: s.id },
+          update: { name: s.name },
+          create: { id: s.id, name: s.name, examDate: new Date(s.examDate), startTime: s.startTime },
+        });
       }
-    }
-    await client.query('COMMIT');
+      const allShifts = await tx.shift.findMany({ orderBy: { id: 'asc' } });
+      for (const c of centres || []) {
+        await tx.centre.upsert({
+          where: { id: c.id },
+          update: { totalSeats: c.totalSeats, groundFloorSeats: c.groundFloorSeats },
+          create: {
+            id: c.id,
+            district: c.district,
+            name: c.name,
+            totalSeats: c.totalSeats,
+            groundFloorSeats: c.groundFloorSeats,
+          },
+        });
+        await tx.centreShiftOccupancy.createMany({
+          data: allShifts.map((sh) => ({
+            centreId: c.id,
+            shiftId: sh.id,
+            totalCapacity: c.totalSeats,
+            groundFloorCapacity: c.groundFloorSeats,
+          })),
+          skipDuplicates: true,
+        });
+      }
+    });
     res.status(201).json({ ok: true, centresCount: centres?.length || 0 });
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
   }
 });
 
 app.get('/centres', async (_req, res) => {
-  const rows = await pool.query(
-    `SELECT c.*, COALESCE(json_agg(o.* ORDER BY o.shift_id) FILTER (WHERE o.shift_id IS NOT NULL), '[]') AS occupancy
-     FROM alloc_svc.centres c
-     LEFT JOIN alloc_svc.centre_shift_occupancy o ON c.id = o.centre_id
-     GROUP BY c.id
-     ORDER BY c.id ASC`
-  );
-  res.json({ centres: rows.rows });
+  const centres = await prisma.centre.findMany({
+    include: { occupancy: { orderBy: { shiftId: 'asc' } } },
+    orderBy: { id: 'asc' },
+  });
+  res.json({ centres });
 });
 
 interface OccupancySlot {
-  centre_id: string;
+  centreId: string;
   district: string;
-  shift_id: string;
-  total_capacity: number;
-  ground_floor_capacity: number;
-  allocated_total: number;
-  allocated_ground_floor: number;
+  shiftId: string;
+  totalCapacity: number;
+  groundFloorCapacity: number;
+  allocatedTotal: number;
+  allocatedGroundFloor: number;
 }
 
 async function allocateCandidateDeterministic(
-  client: PoolClient,
+  tx: Prisma.TransactionClient,
   candidate: {
-    candidate_id: string;
-    pref_district_1: string;
-    pref_district_2: string;
-    pref_district_3: string;
-    needs_ground_floor: boolean;
-    needs_scribe: boolean;
+    candidateId: string;
+    prefDistrict1: string;
+    prefDistrict2: string;
+    prefDistrict3: string;
+    needsGroundFloor: boolean;
+    needsScribe: boolean;
   },
   slots: OccupancySlot[],
   runId: string
 ): Promise<{ centreId: string; shiftId: string; seatNumber: number; isGroundFloor: boolean } | null> {
-  const prefs = [candidate.pref_district_1, candidate.pref_district_2, candidate.pref_district_3];
+  const prefs = [candidate.prefDistrict1, candidate.prefDistrict2, candidate.prefDistrict3];
 
   const findSlot = (districtFilter: string | null) => {
     for (const slot of slots) {
       if (districtFilter && slot.district !== districtFilter) continue;
-      if (slot.allocated_total >= slot.total_capacity) continue;
-      if (candidate.needs_ground_floor) {
-        if (slot.allocated_ground_floor >= slot.ground_floor_capacity) continue;
+      if (slot.allocatedTotal >= slot.totalCapacity) continue;
+      if (candidate.needsGroundFloor) {
+        if (slot.allocatedGroundFloor >= slot.groundFloorCapacity) continue;
         return slot;
       } else {
-        // Prefer centres with remaining non-ground-floor capacity so GF seats are preserved
-        const nonGfRemaining = (slot.total_capacity - slot.ground_floor_capacity) - (slot.allocated_total - slot.allocated_ground_floor);
+        const nonGfRemaining =
+          slot.totalCapacity - slot.groundFloorCapacity - (slot.allocatedTotal - slot.allocatedGroundFloor);
         if (nonGfRemaining > 0) return slot;
       }
     }
-    if (!candidate.needs_ground_floor) {
-      // Fallback to any remaining seat if non-GF seats are full
+    if (!candidate.needsGroundFloor) {
       for (const slot of slots) {
         if (districtFilter && slot.district !== districtFilter) continue;
-        if (slot.allocated_total < slot.total_capacity) return slot;
+        if (slot.allocatedTotal < slot.totalCapacity) return slot;
       }
     }
     return null;
@@ -140,273 +137,250 @@ async function allocateCandidateDeterministic(
     chosen = findSlot(d);
     if (chosen) break;
   }
-  if (!chosen) {
-    chosen = findSlot(null);
-  }
+  if (!chosen) chosen = findSlot(null);
   if (!chosen) return null;
 
-  chosen.allocated_total += 1;
-  if (candidate.needs_ground_floor) {
-    chosen.allocated_ground_floor += 1;
-  }
-  const seatNumber = chosen.allocated_total;
+  chosen.allocatedTotal += 1;
+  if (candidate.needsGroundFloor) chosen.allocatedGroundFloor += 1;
+  const seatNumber = chosen.allocatedTotal;
 
-  await client.query(
-    `UPDATE alloc_svc.centre_shift_occupancy
-     SET allocated_total = $1, allocated_ground_floor = $2
-     WHERE centre_id = $3 AND shift_id = $4`,
-    [chosen.allocated_total, chosen.allocated_ground_floor, chosen.centre_id, chosen.shift_id]
-  );
+  await tx.centreShiftOccupancy.update({
+    where: { centreId_shiftId: { centreId: chosen.centreId, shiftId: chosen.shiftId } },
+    data: {
+      allocatedTotal: chosen.allocatedTotal,
+      allocatedGroundFloor: chosen.allocatedGroundFloor,
+    },
+  });
 
-  await client.query(
-    `INSERT INTO alloc_svc.allocations (
-       id, candidate_id, centre_id, shift_id, seat_number, is_ground_floor, scribe_assigned, allocation_run_id, status
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ACTIVE')
-     ON CONFLICT (candidate_id) DO UPDATE SET
-       centre_id = EXCLUDED.centre_id,
-       shift_id = EXCLUDED.shift_id,
-       seat_number = EXCLUDED.seat_number,
-       is_ground_floor = EXCLUDED.is_ground_floor,
-       scribe_assigned = EXCLUDED.scribe_assigned,
-       allocation_run_id = EXCLUDED.allocation_run_id,
-       status = 'ACTIVE'`,
-    [
-      randomUUID(),
-      candidate.candidate_id,
-      chosen.centre_id,
-      chosen.shift_id,
+  await tx.allocation.upsert({
+    where: { candidateId: candidate.candidateId },
+    update: {
+      centreId: chosen.centreId,
+      shiftId: chosen.shiftId,
       seatNumber,
-      candidate.needs_ground_floor,
-      candidate.needs_scribe,
-      runId,
-    ]
-  );
+      isGroundFloor: candidate.needsGroundFloor,
+      scribeAssigned: candidate.needsScribe,
+      allocationRunId: runId,
+      status: 'ACTIVE',
+    },
+    create: {
+      id: randomUUID(),
+      candidateId: candidate.candidateId,
+      centreId: chosen.centreId,
+      shiftId: chosen.shiftId,
+      seatNumber,
+      isGroundFloor: candidate.needsGroundFloor,
+      scribeAssigned: candidate.needsScribe,
+      allocationRunId: runId,
+      status: 'ACTIVE',
+    },
+  });
 
   return {
-    centreId: chosen.centre_id,
-    shiftId: chosen.shift_id,
+    centreId: chosen.centreId,
+    shiftId: chosen.shiftId,
     seatNumber,
-    isGroundFloor: candidate.needs_ground_floor,
+    isGroundFloor: candidate.needsGroundFloor,
   };
 }
 
 app.post('/allocations/run', async (req, res) => {
   const { reset = false } = (req.body || {}) as { reset?: boolean };
   const runId = `run-${Date.now()}`;
-  const client = await pool.connect();
 
   try {
-    await client.query('BEGIN');
-    // Advisory lock ensures concurrent allocation runs serialize cleanly
-    await client.query(`SELECT pg_advisory_xact_lock(400201)`);
+    const summary = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(400201)`;
 
-    if (reset) {
-      await client.query(`DELETE FROM alloc_svc.allocations`);
-      await client.query(`UPDATE alloc_svc.centre_shift_occupancy SET allocated_total = 0, allocated_ground_floor = 0`);
-    }
-
-    const slotsRes = await client.query<OccupancySlot>(
-      `SELECT o.centre_id, c.district, o.shift_id, o.total_capacity, o.ground_floor_capacity, o.allocated_total, o.allocated_ground_floor
-       FROM alloc_svc.centre_shift_occupancy o
-       JOIN alloc_svc.centres c ON c.id = o.centre_id
-       WHERE c.is_cancelled = FALSE
-       ORDER BY o.centre_id ASC, o.shift_id ASC
-       FOR UPDATE OF o`
-    );
-    const slots = slotsRes.rows;
-
-    const candidatesRes = await client.query<{
-      candidate_id: string;
-      roll_number: string;
-      name: string;
-      photo_key: string;
-      photo_version: number;
-      pref_district_1: string;
-      pref_district_2: string;
-      pref_district_3: string;
-      needs_ground_floor: boolean;
-      needs_scribe: boolean;
-    }>(
-      `SELECT ec.*
-       FROM alloc_svc.eligible_candidates ec
-       LEFT JOIN alloc_svc.allocations a ON a.candidate_id = ec.candidate_id AND a.status = 'ACTIVE'
-       WHERE ec.is_eligible = TRUE AND a.id IS NULL
-       ORDER BY ec.applied_at ASC, ec.candidate_id ASC`
-    );
-
-    let allocatedCount = 0;
-    let unallocatedCount = 0;
-
-    for (const cand of candidatesRes.rows) {
-      const seat = await allocateCandidateDeterministic(client, cand, slots, runId);
-      if (!seat) {
-        unallocatedCount++;
-        continue;
+      if (reset) {
+        await tx.allocation.deleteMany();
+        await tx.centreShiftOccupancy.updateMany({
+          data: { allocatedTotal: 0, allocatedGroundFloor: 0 },
+        });
       }
-      allocatedCount++;
-      // Emit v2 CandidateAllocated event (also compatible with v1 consumers)
-      await insertOutboxEvent(
-        client,
-        'alloc_svc',
-        SERVICE_NAME,
-        'CandidateAllocated',
-        {
-          candidateId: cand.candidate_id,
-          rollNumber: cand.roll_number,
-          name: cand.name,
-          photoKey: cand.photo_key,
-          photoVersion: cand.photo_version,
-          centreId: seat.centreId,
-          shiftId: seat.shiftId,
-          seatNumber: seat.seatNumber,
-          isGroundFloor: seat.isGroundFloor,
-          seatType: seat.isGroundFloor ? 'GROUND_FLOOR' : 'REGULAR',
-          scribeAssigned: cand.needs_scribe,
-          allocationRunId: runId,
-        },
-        2
-      );
-    }
 
-    await client.query('COMMIT');
-    res.json({ ok: true, runId, allocatedCount, unallocatedCount });
+      const rawSlots = await tx.centreShiftOccupancy.findMany({
+        where: { centre: { isCancelled: false } },
+        include: { centre: { select: { district: true } } },
+        orderBy: [{ centreId: 'asc' }, { shiftId: 'asc' }],
+      });
+      const slots: OccupancySlot[] = rawSlots.map((s) => ({
+        centreId: s.centreId,
+        district: s.centre.district,
+        shiftId: s.shiftId,
+        totalCapacity: s.totalCapacity,
+        groundFloorCapacity: s.groundFloorCapacity,
+        allocatedTotal: s.allocatedTotal,
+        allocatedGroundFloor: s.allocatedGroundFloor,
+      }));
+
+      const activeAllocs = await tx.allocation.findMany({
+        where: { status: 'ACTIVE' },
+        select: { candidateId: true },
+      });
+      const allocatedSet = new Set(activeAllocs.map((a) => a.candidateId));
+
+      const eligible = await tx.eligibleCandidate.findMany({
+        where: { isEligible: true },
+        orderBy: [{ appliedAt: 'asc' }, { candidateId: 'asc' }],
+      });
+
+      let allocatedCount = 0;
+      let unallocatedCount = 0;
+
+      for (const cand of eligible) {
+        if (allocatedSet.has(cand.candidateId)) continue;
+        const seat = await allocateCandidateDeterministic(tx, cand, slots, runId);
+        if (!seat) {
+          unallocatedCount++;
+          continue;
+        }
+        allocatedCount++;
+        await insertOutboxEvent(
+          tx,
+          'alloc_svc',
+          SERVICE_NAME,
+          'CandidateAllocated',
+          {
+            candidateId: cand.candidateId,
+            rollNumber: cand.rollNumber,
+            name: cand.name,
+            photoKey: cand.photoKey,
+            photoVersion: cand.photoVersion,
+            centreId: seat.centreId,
+            shiftId: seat.shiftId,
+            seatNumber: seat.seatNumber,
+            isGroundFloor: seat.isGroundFloor,
+            seatType: seat.isGroundFloor ? 'GROUND_FLOOR' : 'REGULAR',
+            scribeAssigned: cand.needsScribe,
+            allocationRunId: runId,
+          },
+          2
+        );
+      }
+
+      return { allocatedCount, unallocatedCount };
+    });
+
+    res.json({ ok: true, runId, ...summary });
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
   }
 });
 
 app.get('/allocations', async (_req, res) => {
-  const rows = await pool.query(`SELECT * FROM alloc_svc.allocations ORDER BY created_at DESC LIMIT 200`);
-  res.json({ allocations: rows.rows });
+  const allocations = await prisma.allocation.findMany({ orderBy: { createdAt: 'desc' }, take: 200 });
+  res.json({ allocations });
 });
 
 app.post('/centres/:id/cancel', async (req, res) => {
   const centreId = req.params.id;
   const runId = `cancel-${centreId}-${Date.now()}`;
-  const client = await pool.connect();
-  const priorityJobs: Array<{ candidateId: string; version: number }> = [];
 
   try {
-    await client.query('BEGIN');
-    await client.query(`SELECT pg_advisory_xact_lock(400201)`);
+    const result = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(400201)`;
 
-    const cRes = await client.query(`SELECT * FROM alloc_svc.centres WHERE id = $1 FOR UPDATE`, [centreId]);
-    if (cRes.rowCount === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'Centre not found' });
-    }
-    await client.query(`UPDATE alloc_svc.centres SET is_cancelled = TRUE WHERE id = $1`, [centreId]);
+      const centre = await tx.centre.findUnique({ where: { id: centreId } });
+      if (!centre) return null;
 
-    const displaced = await client.query<{
-      candidate_id: string;
-      shift_id: string;
-      is_ground_floor: boolean;
-      roll_number: string;
-      name: string;
-      photo_key: string;
-      photo_version: number;
-      pref_district_1: string;
-      pref_district_2: string;
-      pref_district_3: string;
-      needs_ground_floor: boolean;
-      needs_scribe: boolean;
-    }>(
-      `SELECT a.candidate_id, a.shift_id, a.is_ground_floor, ec.*
-       FROM alloc_svc.allocations a
-       JOIN alloc_svc.eligible_candidates ec ON ec.candidate_id = a.candidate_id
-       WHERE a.centre_id = $1 AND a.status = 'ACTIVE'
-       ORDER BY ec.applied_at ASC, a.candidate_id ASC
-       FOR UPDATE OF a`,
-      [centreId]
-    );
+      await tx.centre.update({ where: { id: centreId }, data: { isCancelled: true } });
 
-    await client.query(
-      `UPDATE alloc_svc.centre_shift_occupancy SET allocated_total = 0, allocated_ground_floor = 0 WHERE centre_id = $1`,
-      [centreId]
-    );
+      const displacedAllocs = await tx.allocation.findMany({
+        where: { centreId, status: 'ACTIVE' },
+      });
+      const displacedIds = displacedAllocs.map((a) => a.candidateId);
+      const displacedCands = await tx.eligibleCandidate.findMany({
+        where: { candidateId: { in: displacedIds } },
+        orderBy: [{ appliedAt: 'asc' }, { candidateId: 'asc' }],
+      });
 
-    const slotsRes = await client.query<OccupancySlot>(
-      `SELECT o.centre_id, c.district, o.shift_id, o.total_capacity, o.ground_floor_capacity, o.allocated_total, o.allocated_ground_floor
-       FROM alloc_svc.centre_shift_occupancy o
-       JOIN alloc_svc.centres c ON c.id = o.centre_id
-       WHERE c.is_cancelled = FALSE
-       ORDER BY o.centre_id ASC, o.shift_id ASC
-       FOR UPDATE OF o`
-    );
-    const slots = slotsRes.rows;
+      await tx.centreShiftOccupancy.updateMany({
+        where: { centreId },
+        data: { allocatedTotal: 0, allocatedGroundFloor: 0 },
+      });
 
-    let reallocated = 0;
-    for (const cand of displaced.rows) {
-      // Invalidate old admit card(s)
-      const inv = await client.query<{ qr_token: string; version: number }>(
-        `UPDATE alloc_svc.admit_cards
-         SET status = 'INVALIDATED', invalidation_reason = 'CENTRE_CANCELLED', updated_at = NOW()
-         WHERE candidate_id = $1 AND status != 'INVALIDATED'
-         RETURNING qr_token, version`,
-        [cand.candidate_id]
-      );
-      for (const oldCard of inv.rows) {
-        await insertOutboxEvent(client, 'alloc_svc', SERVICE_NAME, 'AdmitCardInvalidated', {
-          candidateId: cand.candidate_id,
-          qrToken: oldCard.qr_token,
-          version: oldCard.version,
-          reason: 'CENTRE_CANCELLED',
+      const rawSlots = await tx.centreShiftOccupancy.findMany({
+        where: { centre: { isCancelled: false } },
+        include: { centre: { select: { district: true } } },
+        orderBy: [{ centreId: 'asc' }, { shiftId: 'asc' }],
+      });
+      const slots: OccupancySlot[] = rawSlots.map((s) => ({
+        centreId: s.centreId,
+        district: s.centre.district,
+        shiftId: s.shiftId,
+        totalCapacity: s.totalCapacity,
+        groundFloorCapacity: s.groundFloorCapacity,
+        allocatedTotal: s.allocatedTotal,
+        allocatedGroundFloor: s.allocatedGroundFloor,
+      }));
+
+      const priorityJobs: Array<{ candidateId: string; version: number }> = [];
+      let reallocated = 0;
+
+      for (const cand of displacedCands) {
+        const activeCards = await tx.admitCard.findMany({
+          where: { candidateId: cand.candidateId, status: { not: 'INVALIDATED' } },
         });
-      }
+        if (activeCards.length > 0) {
+          await tx.admitCard.updateMany({
+            where: { candidateId: cand.candidateId, status: { not: 'INVALIDATED' } },
+            data: { status: 'INVALIDATED', invalidationReason: 'CENTRE_CANCELLED', updatedAt: new Date() },
+          });
+          for (const oldCard of activeCards) {
+            await insertOutboxEvent(tx, 'alloc_svc', SERVICE_NAME, 'AdmitCardInvalidated', {
+              candidateId: cand.candidateId,
+              qrToken: oldCard.qrToken,
+              version: oldCard.version,
+              reason: 'CENTRE_CANCELLED',
+            });
+          }
+        }
 
-      const newSeat = await allocateCandidateDeterministic(client, cand, slots, runId);
-      if (!newSeat) continue;
-      reallocated++;
+        const newSeat = await allocateCandidateDeterministic(tx, cand, slots, runId);
+        if (!newSeat) continue;
+        reallocated++;
 
-      const maxVerRes = await client.query<{ max_v: number }>(
-        `SELECT COALESCE(MAX(version), 0) AS max_v FROM alloc_svc.admit_cards WHERE candidate_id = $1`,
-        [cand.candidate_id]
-      );
-      const nextVersion = (maxVerRes.rows[0]?.max_v || 0) + 1;
-      const qrToken = `QR-${cand.candidate_id}-v${nextVersion}-${signHmac(`${cand.candidate_id}:${nextVersion}`).slice(0, 12)}`;
+        const maxVer = await tx.admitCard.aggregate({
+          where: { candidateId: cand.candidateId },
+          _max: { version: true },
+        });
+        const nextVersion = (maxVer._max.version || 0) + 1;
+        const qrToken = `QR-${cand.candidateId}-v${nextVersion}-${signHmac(`${cand.candidateId}:${nextVersion}`).slice(0, 12)}`;
 
-      await client.query(
-        `INSERT INTO alloc_svc.admit_cards (
-           id, candidate_id, version, qr_token, photo_version, centre_id, shift_id, seat_number, status
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING')`,
-        [
-          randomUUID(),
-          cand.candidate_id,
-          nextVersion,
-          qrToken,
-          cand.photo_version,
-          newSeat.centreId,
-          newSeat.shiftId,
-          newSeat.seatNumber,
-        ]
-      );
+        await tx.admitCard.create({
+          data: {
+            id: randomUUID(),
+            candidateId: cand.candidateId,
+            version: nextVersion,
+            qrToken,
+            photoVersion: cand.photoVersion,
+            centreId: newSeat.centreId,
+            shiftId: newSeat.shiftId,
+            seatNumber: newSeat.seatNumber,
+            status: 'PENDING',
+          },
+        });
 
-      priorityJobs.push({ candidateId: cand.candidate_id, version: nextVersion });
+        priorityJobs.push({ candidateId: cand.candidateId, version: nextVersion });
 
-      await insertOutboxEvent(
-        client,
-        'alloc_svc',
-        SERVICE_NAME,
-        'CentreCancelledReallocated',
-        {
-          candidateId: cand.candidate_id,
+        await insertOutboxEvent(tx, 'alloc_svc', SERVICE_NAME, 'CentreCancelledReallocated', {
+          candidateId: cand.candidateId,
           oldCentreId: centreId,
           newCentreId: newSeat.centreId,
           newShiftId: newSeat.shiftId,
           newSeatNumber: newSeat.seatNumber,
           qrToken,
           version: nextVersion,
-        },
-        1
-      );
-    }
+        });
+      }
 
-    await client.query('COMMIT');
+      return { displacedCount: displacedCands.length, reallocatedCount: reallocated, priorityJobs };
+    });
 
-    for (const j of priorityJobs) {
+    if (!result) return res.status(404).json({ error: 'Centre not found' });
+
+    for (const j of result.priorityJobs) {
       await enqueueJob(
         admitCardQueue,
         'generate-admit-card',
@@ -415,61 +389,64 @@ app.post('/centres/:id/cancel', async (req, res) => {
       );
     }
 
-    res.json({ ok: true, cancelledCentreId: centreId, displacedCount: displaced.rowCount, reallocatedCount: reallocated });
+    res.json({
+      ok: true,
+      cancelledCentreId: centreId,
+      displacedCount: result.displacedCount,
+      reallocatedCount: result.reallocatedCount,
+    });
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
   }
 });
 
 app.post('/admit-cards/generate', async (_req, res) => {
-  const client = await pool.connect();
-  const jobsToEnqueue: Array<{ candidateId: string; version: number }> = [];
   try {
-    await client.query('BEGIN');
-    const missing = await client.query<{
-      candidate_id: string;
-      centre_id: string;
-      shift_id: string;
-      seat_number: number;
-      photo_version: number;
-    }>(
-      `SELECT a.candidate_id, a.centre_id, a.shift_id, a.seat_number, ec.photo_version
-       FROM alloc_svc.allocations a
-       JOIN alloc_svc.eligible_candidates ec ON ec.candidate_id = a.candidate_id
-       LEFT JOIN alloc_svc.admit_cards ac ON ac.candidate_id = a.candidate_id AND ac.status IN ('VALID', 'PENDING', 'GENERATING')
-       WHERE a.status = 'ACTIVE' AND ac.id IS NULL
-       ORDER BY a.created_at ASC`
-    );
+    const jobsToEnqueue = await prisma.$transaction(async (tx) => {
+      const activeAllocs = await tx.allocation.findMany({
+        where: { status: 'ACTIVE' },
+        orderBy: { createdAt: 'asc' },
+      });
+      const existingCards = await tx.admitCard.findMany({
+        where: { status: { in: ['VALID', 'PENDING', 'GENERATING'] } },
+        select: { candidateId: true },
+      });
+      const hasCard = new Set(existingCards.map((c) => c.candidateId));
+      const cands = await tx.eligibleCandidate.findMany({
+        where: { candidateId: { in: activeAllocs.map((a) => a.candidateId) } },
+      });
+      const candMap = new Map(cands.map((c) => [c.candidateId, c]));
 
-    for (const row of missing.rows) {
-      const maxVer = await client.query<{ max_v: number }>(
-        `SELECT COALESCE(MAX(version), 0) AS max_v FROM alloc_svc.admit_cards WHERE candidate_id = $1`,
-        [row.candidate_id]
-      );
-      const nextVersion = (maxVer.rows[0]?.max_v || 0) + 1;
-      const qrToken = `QR-${row.candidate_id}-v${nextVersion}-${signHmac(`${row.candidate_id}:${nextVersion}`).slice(0, 12)}`;
+      const jobs: Array<{ candidateId: string; version: number }> = [];
+      for (const alloc of activeAllocs) {
+        if (hasCard.has(alloc.candidateId)) continue;
+        const cand = candMap.get(alloc.candidateId);
+        if (!cand) continue;
 
-      await client.query(
-        `INSERT INTO alloc_svc.admit_cards (
-           id, candidate_id, version, qr_token, photo_version, centre_id, shift_id, seat_number, status
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING')`,
-        [
-          randomUUID(),
-          row.candidate_id,
-          nextVersion,
-          qrToken,
-          row.photo_version,
-          row.centre_id,
-          row.shift_id,
-          row.seat_number,
-        ]
-      );
-      jobsToEnqueue.push({ candidateId: row.candidate_id, version: nextVersion });
-    }
-    await client.query('COMMIT');
+        const maxVer = await tx.admitCard.aggregate({
+          where: { candidateId: alloc.candidateId },
+          _max: { version: true },
+        });
+        const nextVersion = (maxVer._max.version || 0) + 1;
+        const qrToken = `QR-${alloc.candidateId}-v${nextVersion}-${signHmac(`${alloc.candidateId}:${nextVersion}`).slice(0, 12)}`;
+
+        await tx.admitCard.create({
+          data: {
+            id: randomUUID(),
+            candidateId: alloc.candidateId,
+            version: nextVersion,
+            qrToken,
+            photoVersion: cand.photoVersion,
+            centreId: alloc.centreId,
+            shiftId: alloc.shiftId,
+            seatNumber: alloc.seatNumber,
+            status: 'PENDING',
+          },
+        });
+        jobs.push({ candidateId: alloc.candidateId, version: nextVersion });
+      }
+      return jobs;
+    });
 
     for (const j of jobsToEnqueue) {
       await enqueueJob(
@@ -482,22 +459,20 @@ app.post('/admit-cards/generate', async (_req, res) => {
 
     res.json({ ok: true, enqueuedCount: jobsToEnqueue.length });
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    client.release();
   }
 });
 
 app.get('/admit-cards/stats', async (_req, res) => {
-  const stats = await pool.query(
-    `SELECT status, COUNT(*)::int AS count FROM alloc_svc.admit_cards GROUP BY status`
-  );
-  res.json({ stats: stats.rows });
+  const grouped = await prisma.admitCard.groupBy({
+    by: ['status'],
+    _count: { _all: true },
+  });
+  res.json({ stats: grouped.map((g) => ({ status: g.status, count: g._count._all })) });
 });
 
 async function handleDomainEvent(envelope: EventEnvelope) {
-  await withIdempotentEvent('alloc_svc', envelope.eventId, SERVICE_NAME, async (client) => {
+  await withIdempotentEvent('alloc_svc', envelope.eventId, SERVICE_NAME, async (tx) => {
     if (envelope.eventType === 'CandidateRegistered') {
       const p = envelope.payload as {
         candidateId: string;
@@ -511,84 +486,79 @@ async function handleDomainEvent(envelope: EventEnvelope) {
         feeStatus: string;
         appliedAt: string;
       };
-      await client.query(
-        `INSERT INTO alloc_svc.eligible_candidates (
-           candidate_id, roll_number, name, photo_key, photo_version,
-           pref_district_1, pref_district_2, pref_district_3,
-           needs_ground_floor, needs_scribe, is_eligible, applied_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-         ON CONFLICT (candidate_id) DO NOTHING`,
-        [
-          p.candidateId,
-          p.rollNumber,
-          p.name,
-          p.photoKey,
-          p.photoVersion,
-          p.prefDistricts[0],
-          p.prefDistricts[1],
-          p.prefDistricts[2],
-          p.needsGroundFloor,
-          p.needsScribe,
-          p.feeStatus === 'WAIVED' || p.feeStatus === 'PAID',
-          p.appliedAt,
-        ]
-      );
+      await tx.eligibleCandidate.createMany({
+        data: [
+          {
+            candidateId: p.candidateId,
+            rollNumber: p.rollNumber,
+            name: p.name,
+            photoKey: p.photoKey,
+            photoVersion: p.photoVersion,
+            prefDistrict1: p.prefDistricts[0],
+            prefDistrict2: p.prefDistricts[1],
+            prefDistrict3: p.prefDistricts[2],
+            needsGroundFloor: p.needsGroundFloor,
+            needsScribe: p.needsScribe,
+            isEligible: p.feeStatus === 'WAIVED' || p.feeStatus === 'PAID',
+            appliedAt: new Date(p.appliedAt),
+          },
+        ],
+        skipDuplicates: true,
+      });
     } else if (envelope.eventType === 'FeePaid') {
       const p = envelope.payload as { candidateId: string };
-      await client.query(`UPDATE alloc_svc.eligible_candidates SET is_eligible = TRUE WHERE candidate_id = $1`, [
-        p.candidateId,
-      ]);
+      await tx.eligibleCandidate.updateMany({
+        where: { candidateId: p.candidateId },
+        data: { isEligible: true },
+      });
     } else if (envelope.eventType === 'CandidatePhotoUpdated') {
       const p = envelope.payload as { candidateId: string; photoKey: string; photoVersion: number };
-      await client.query(
-        `UPDATE alloc_svc.eligible_candidates SET photo_key = $1, photo_version = $2 WHERE candidate_id = $3`,
-        [p.photoKey, p.photoVersion, p.candidateId]
-      );
-      const allocRes = await client.query<{ centre_id: string; shift_id: string; seat_number: number }>(
-        `SELECT centre_id, shift_id, seat_number FROM alloc_svc.allocations WHERE candidate_id = $1 AND status = 'ACTIVE'`,
-        [p.candidateId]
-      );
-      if ((allocRes.rowCount ?? 0) > 0) {
-        const alloc = allocRes.rows[0];
-        const inv = await client.query<{ qr_token: string; version: number }>(
-          `UPDATE alloc_svc.admit_cards
-           SET status = 'INVALIDATED', invalidation_reason = 'PHOTO_UPDATED', updated_at = NOW()
-           WHERE candidate_id = $1 AND status != 'INVALIDATED'
-           RETURNING qr_token, version`,
-          [p.candidateId]
-        );
-        for (const old of inv.rows) {
-          await insertOutboxEvent(client, 'alloc_svc', SERVICE_NAME, 'AdmitCardInvalidated', {
-            candidateId: p.candidateId,
-            qrToken: old.qr_token,
-            version: old.version,
-            reason: 'PHOTO_UPDATED',
+      await tx.eligibleCandidate.updateMany({
+        where: { candidateId: p.candidateId },
+        data: { photoKey: p.photoKey, photoVersion: p.photoVersion },
+      });
+      const alloc = await tx.allocation.findFirst({
+        where: { candidateId: p.candidateId, status: 'ACTIVE' },
+      });
+      if (alloc) {
+        const oldCards = await tx.admitCard.findMany({
+          where: { candidateId: p.candidateId, status: { not: 'INVALIDATED' } },
+        });
+        if (oldCards.length > 0) {
+          await tx.admitCard.updateMany({
+            where: { candidateId: p.candidateId, status: { not: 'INVALIDATED' } },
+            data: { status: 'INVALIDATED', invalidationReason: 'PHOTO_UPDATED', updatedAt: new Date() },
           });
+          for (const old of oldCards) {
+            await insertOutboxEvent(tx, 'alloc_svc', SERVICE_NAME, 'AdmitCardInvalidated', {
+              candidateId: p.candidateId,
+              qrToken: old.qrToken,
+              version: old.version,
+              reason: 'PHOTO_UPDATED',
+            });
+          }
         }
-        const maxVer = await client.query<{ max_v: number }>(
-          `SELECT COALESCE(MAX(version), 0) AS max_v FROM alloc_svc.admit_cards WHERE candidate_id = $1`,
-          [p.candidateId]
-        );
-        const nextVersion = (maxVer.rows[0]?.max_v || 0) + 1;
+        const maxVer = await tx.admitCard.aggregate({
+          where: { candidateId: p.candidateId },
+          _max: { version: true },
+        });
+        const nextVersion = (maxVer._max.version || 0) + 1;
         const qrToken = `QR-${p.candidateId}-v${nextVersion}-${signHmac(`${p.candidateId}:${nextVersion}`).slice(0, 12)}`;
 
-        await client.query(
-          `INSERT INTO alloc_svc.admit_cards (
-             id, candidate_id, version, qr_token, photo_version, centre_id, shift_id, seat_number, status
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING')`,
-          [
-            randomUUID(),
-            p.candidateId,
-            nextVersion,
+        await tx.admitCard.create({
+          data: {
+            id: randomUUID(),
+            candidateId: p.candidateId,
+            version: nextVersion,
             qrToken,
-            p.photoVersion,
-            alloc.centre_id,
-            alloc.shift_id,
-            alloc.seat_number,
-          ]
-        );
+            photoVersion: p.photoVersion,
+            centreId: alloc.centreId,
+            shiftId: alloc.shiftId,
+            seatNumber: alloc.seatNumber,
+            status: 'PENDING',
+          },
+        });
 
-        // Priority 1 jumps ahead of bulk run (priority 10)
         await enqueueJob(
           admitCardQueue,
           'generate-admit-card',

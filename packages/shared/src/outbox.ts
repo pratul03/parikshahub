@@ -1,11 +1,13 @@
-import { getPgPool } from './db.js';
+import { getPrisma, Prisma } from './db.js';
 import { buildEvent, publishEventToStream, type EventEnvelope } from './events.js';
 import { createLogger } from './logger.js';
-import type { PoolClient } from 'pg';
+
+export type OutboxSchema = 'app_svc' | 'alloc_svc' | 'scoring_svc' | 'notif_svc';
+export type EventSchema = OutboxSchema | 'read_svc';
 
 export async function insertOutboxEvent(
-  client: PoolClient,
-  schema: string,
+  tx: Prisma.TransactionClient,
+  schema: OutboxSchema,
   producer: string,
   eventType: string,
   payload: Record<string, unknown>,
@@ -13,16 +15,24 @@ export async function insertOutboxEvent(
   correlationId?: string
 ): Promise<EventEnvelope> {
   const envelope = buildEvent(producer, eventType, payload, version, correlationId);
-  await client.query(
-    `INSERT INTO ${schema}.outbox_events (id, event_type, version, correlation_id, payload, created_at)
-     VALUES ($1, $2, $3, $4, $5, NOW())`,
-    [envelope.eventId, envelope.eventType, envelope.version, envelope.correlationId, JSON.stringify(envelope)]
-  );
+  const data = {
+    id: envelope.eventId,
+    eventType: envelope.eventType,
+    version: envelope.version,
+    correlationId: envelope.correlationId,
+    payload: envelope as unknown as Prisma.InputJsonValue,
+  };
+
+  if (schema === 'app_svc') await tx.appOutboxEvent.create({ data });
+  else if (schema === 'alloc_svc') await tx.allocOutboxEvent.create({ data });
+  else if (schema === 'scoring_svc') await tx.scoringOutboxEvent.create({ data });
+  else await tx.notifOutboxEvent.create({ data });
+
   return envelope;
 }
 
-export function startOutboxRelay(schema: string, serviceName: string, intervalMs: number = 150): { stop: () => void } {
-  const pool = getPgPool();
+export function startOutboxRelay(schema: OutboxSchema, serviceName: string, intervalMs: number = 150): { stop: () => void } {
+  const prisma = getPrisma();
   const logger = createLogger(serviceName);
   let stopped = false;
   let timer: NodeJS.Timeout | null = null;
@@ -32,27 +42,28 @@ export function startOutboxRelay(schema: string, serviceName: string, intervalMs
     if (stopped || busy) return;
     busy = true;
     try {
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-        const res = await client.query<{ id: string; payload: EventEnvelope }>(
+      await prisma.$transaction(async (tx) => {
+        const rows = await tx.$queryRawUnsafe<Array<{ id: string; payload: EventEnvelope }>>(
           `SELECT id, payload FROM ${schema}.outbox_events
            WHERE published_at IS NULL
            ORDER BY created_at ASC
            LIMIT 50
            FOR UPDATE SKIP LOCKED`
         );
-        for (const row of res.rows) {
+        for (const row of rows) {
           await publishEventToStream(row.payload);
-          await client.query(`UPDATE ${schema}.outbox_events SET published_at = NOW() WHERE id = $1`, [row.id]);
+          const now = new Date();
+          if (schema === 'app_svc') {
+            await tx.appOutboxEvent.update({ where: { id: row.id }, data: { publishedAt: now } });
+          } else if (schema === 'alloc_svc') {
+            await tx.allocOutboxEvent.update({ where: { id: row.id }, data: { publishedAt: now } });
+          } else if (schema === 'scoring_svc') {
+            await tx.scoringOutboxEvent.update({ where: { id: row.id }, data: { publishedAt: now } });
+          } else {
+            await tx.notifOutboxEvent.update({ where: { id: row.id }, data: { publishedAt: now } });
+          }
         }
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK');
-        throw err;
-      } finally {
-        client.release();
-      }
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       logger.error(`Outbox relay error on ${schema}`, { error: msg });
@@ -75,36 +86,31 @@ export function startOutboxRelay(schema: string, serviceName: string, intervalMs
 }
 
 /**
- * Idempotent event consumption helper using each service's own processed_events table.
+ * Idempotent event consumption helper using each service's own processed_events table via Prisma.
  */
 export async function withIdempotentEvent(
-  schema: string,
+  schema: EventSchema,
   eventId: string,
   consumerName: string,
-  fn: (client: PoolClient) => Promise<void>
+  fn: (tx: Prisma.TransactionClient) => Promise<void>
 ): Promise<boolean> {
-  const pool = getPgPool();
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const inserted = await client.query(
-      `INSERT INTO ${schema}.processed_events (event_id, consumer_name, processed_at)
-       VALUES ($1, $2, NOW())
-       ON CONFLICT (event_id, consumer_name) DO NOTHING
-       RETURNING event_id`,
-      [eventId, consumerName]
-    );
-    if (inserted.rowCount === 0) {
-      await client.query('COMMIT');
-      return false; // Already processed
+  const prisma = getPrisma();
+  return prisma.$transaction(async (tx) => {
+    const data = { eventId, consumerName };
+    let insertedCount = 0;
+    if (schema === 'app_svc') {
+      insertedCount = (await tx.appProcessedEvent.createMany({ data: [data], skipDuplicates: true })).count;
+    } else if (schema === 'alloc_svc') {
+      insertedCount = (await tx.allocProcessedEvent.createMany({ data: [data], skipDuplicates: true })).count;
+    } else if (schema === 'scoring_svc') {
+      insertedCount = (await tx.scoringProcessedEvent.createMany({ data: [data], skipDuplicates: true })).count;
+    } else if (schema === 'notif_svc') {
+      insertedCount = (await tx.notifProcessedEvent.createMany({ data: [data], skipDuplicates: true })).count;
+    } else {
+      insertedCount = (await tx.readProcessedEvent.createMany({ data: [data], skipDuplicates: true })).count;
     }
-    await fn(client);
-    await client.query('COMMIT');
+    if (insertedCount === 0) return false;
+    await fn(tx);
     return true;
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }

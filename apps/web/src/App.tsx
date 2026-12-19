@@ -86,7 +86,7 @@ export default function App() {
 
   const selectedCandidate = candidates.find((c) => c.id === selectedCandidateId);
   const openReviewCount = reviewItems.filter((i) => i.status === 'OPEN').length;
-  const activeCentres = centres.filter((c) => !c.is_cancelled).length;
+  const activeCentres = centres.filter((c) => !c.isCancelled).length;
 
   async function runAction(label: string, fn: () => Promise<void>) {
     setBusy(label);
@@ -292,17 +292,17 @@ export default function App() {
                           </td>
                           <td>{c.district}</td>
                           <td>
-                            {c.total_seats} <span style={{ color: '#64748b' }}>({c.ground_floor_seats} GF)</span>
+                            {c.totalSeats} <span style={{ color: '#64748b' }}>({c.groundFloorSeats} GF)</span>
                           </td>
                           <td>
-                            {c.is_cancelled ? (
+                            {c.isCancelled ? (
                               <span className="badge badge-red">CANCELLED</span>
                             ) : (
                               <span className="badge badge-green">ACTIVE</span>
                             )}
                           </td>
                           <td>
-                            {!c.is_cancelled && (
+                            {!c.isCancelled && (
                               <button
                                 className="btn btn-danger btn-sm"
                                 onClick={() =>
@@ -393,7 +393,7 @@ export default function App() {
                 >
                   {candidates.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.roll_number} — {c.name} ({c.fee_status})
+                      {c.rollNumber} — {c.name} ({c.feeStatus})
                     </option>
                   ))}
                 </select>
@@ -409,7 +409,7 @@ export default function App() {
                       },
                       body: JSON.stringify({ photoData: `new-photo-${Date.now()}` }),
                     }).then((x) => x.json());
-                    appendLog(`Photo updated -> v${r.photo_version} (priority admit card queued)`);
+                    appendLog(`Photo updated -> v${r.photoVersion} (priority admit card queued)`);
                     setTimeout(() => void loadCandidateViews(selectedCandidateId), 700);
                   }}
                 >
@@ -422,14 +422,14 @@ export default function App() {
 
               {selectedCandidate && (
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 14 }}>
-                  <span className="badge badge-blue">Roll: {selectedCandidate.roll_number}</span>
-                  <span className="badge badge-green">Fee: {selectedCandidate.fee_status}</span>
+                  <span className="badge badge-blue">Roll: {selectedCandidate.rollNumber}</span>
+                  <span className="badge badge-green">Fee: {selectedCandidate.feeStatus}</span>
                   <span className="badge badge-gray">
-                    Prefs: {selectedCandidate.pref_district_1}, {selectedCandidate.pref_district_2},{' '}
-                    {selectedCandidate.pref_district_3}
+                    Prefs: {selectedCandidate.prefDistrict1}, {selectedCandidate.prefDistrict2},{' '}
+                    {selectedCandidate.prefDistrict3}
                   </span>
-                  {selectedCandidate.needs_ground_floor && <span className="badge badge-amber">Ground Floor</span>}
-                  {selectedCandidate.needs_scribe && <span className="badge badge-amber">Scribe Assigned</span>}
+                  {selectedCandidate.needsGroundFloor && <span className="badge badge-amber">Ground Floor</span>}
+                  {selectedCandidate.needsScribe && <span className="badge badge-amber">Scribe Assigned</span>}
                 </div>
               )}
             </div>
@@ -447,24 +447,24 @@ export default function App() {
                 {admitView && !admitView.error ? (
                   <div style={{ fontSize: 13 }}>
                     <p>
-                      <strong>Centre:</strong> {admitView.centre_id || 'Pending allocation'} |{' '}
-                      <strong>Shift:</strong> {admitView.shift_id || '—'} | <strong>Seat:</strong>{' '}
-                      {admitView.seat_number || '—'}
+                      <strong>Centre:</strong> {admitView.centreId || 'Pending allocation'} |{' '}
+                      <strong>Shift:</strong> {admitView.shiftId || '—'} | <strong>Seat:</strong>{' '}
+                      {admitView.seatNumber || '—'}
                     </p>
                     <p>
                       <strong>Version:</strong> v{admitView.version || 0}
                     </p>
-                    {admitView.qr_token && (
+                    {admitView.qrToken && (
                       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                         <code style={{ background: '#f1f5f9', padding: '4px 8px', borderRadius: 6, fontSize: 12 }}>
-                          {admitView.qr_token}
+                          {admitView.qrToken}
                         </code>
                         <button
                           className="btn btn-secondary btn-sm"
                           onClick={async () => {
-                            setQrInput(admitView.qr_token);
+                            setQrInput(admitView.qrToken);
                             const r = await fetch(
-                              `${API.read}/qr/${encodeURIComponent(admitView.qr_token)}`
+                              `${API.read}/qr/${encodeURIComponent(admitView.qrToken)}`
                             ).then((x) => x.json());
                             setQrResult(r);
                             setTab('qr');
@@ -484,22 +484,22 @@ export default function App() {
                 <div className="card-title">
                   <span>Result & Revision Trace</span>
                   {resultView?.latest && (
-                    <span className="badge badge-green">Rev {resultView.latest.revision_number}</span>
+                    <span className="badge badge-green">Rev {resultView.latest.revisionNumber}</span>
                   )}
                 </div>
                 {resultView?.latest ? (
                   <div style={{ fontSize: 13 }}>
                     <p>
-                      <strong>Normalised Marks:</strong> {resultView.latest.normalised_marks} (Raw:{' '}
-                      {resultView.latest.raw_marks})
+                      <strong>Normalised Marks:</strong> {resultView.latest.normalisedMarks} (Raw:{' '}
+                      {resultView.latest.rawMarks})
                     </p>
                     <p>
                       <strong>Rank:</strong> #{resultView.latest.rank} | <strong>Status:</strong>{' '}
-                      <span className="badge badge-blue">{resultView.latest.selection_status}</span>
+                      <span className="badge badge-blue">{resultView.latest.selectionStatus}</span>
                     </p>
-                    {resultView.latest.department_id && (
+                    {resultView.latest.departmentId && (
                       <p>
-                        <strong>Allotted Post:</strong> {resultView.latest.post_name} ({resultView.latest.department_id})
+                        <strong>Allotted Post:</strong> {resultView.latest.postName} ({resultView.latest.departmentId})
                       </p>
                     )}
                     <p style={{ color: '#64748b' }}>
@@ -536,12 +536,12 @@ export default function App() {
                   {reviewItems.map((item) => (
                     <tr key={item.id}>
                       <td>
-                        <code>{item.sheet_id.slice(0, 12)}...</code>
+                        <code>{item.sheetId.slice(0, 12)}...</code>
                       </td>
                       <td>
-                        <code>{item.candidate_id.slice(0, 12)}...</code>
+                        <code>{item.candidateId.slice(0, 12)}...</code>
                       </td>
-                      <td>{item.shift_id}</td>
+                      <td>{item.shiftId}</td>
                       <td>
                         <span className={`badge ${item.status === 'OPEN' ? 'badge-amber' : 'badge-green'}`}>
                           {item.status}

@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "build": "pnpm -r --if-present build",
-    "migrate": "tsx scripts/migrate.ts",
+    "migrate": "pnpm --filter @parikshahub/shared exec prisma migrate deploy",
     "seed": "tsx scripts/seed.ts",
     "dev:local": "tsx scripts/dev-local.ts",
     "test": "tsx --test tests/**/*.test.ts",

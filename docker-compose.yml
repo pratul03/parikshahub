@@ -31,7 +31,7 @@ services:
 
   migrate:
     <<: *backend
-    command: ["pnpm", "exec", "tsx", "scripts/migrate.ts"]
+    command: ["pnpm", "--filter", "@parikshahub/shared", "exec", "prisma", "migrate", "deploy"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/parikshahub
     depends_on:

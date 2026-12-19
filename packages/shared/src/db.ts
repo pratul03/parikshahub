@@ -1,21 +1,18 @@
-import pg from 'pg';
-import { drizzle } from 'drizzle-orm/node-postgres';
+import { PrismaClient, Prisma } from '@prisma/client';
 import { config } from './config.js';
 
-const { Pool } = pg;
+let sharedPrisma: PrismaClient | null = null;
 
-let sharedPool: pg.Pool | null = null;
-
-export function getPgPool(): pg.Pool {
-  if (!sharedPool) {
-    sharedPool = new Pool({
-      connectionString: config.databaseUrl,
-      max: 20,
+export function getPrisma(): PrismaClient {
+  if (!sharedPrisma) {
+    sharedPrisma = new PrismaClient({
+      datasources: {
+        db: { url: config.databaseUrl },
+      },
     });
   }
-  return sharedPool;
+  return sharedPrisma;
 }
 
-export function createDb<TSchema extends Record<string, unknown>>(schema: TSchema) {
-  return drizzle(getPgPool(), { schema });
-}
+export const prisma = getPrisma();
+export { Prisma, PrismaClient };

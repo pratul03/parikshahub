@@ -1,6 +1,6 @@
-import { config, getPgPool } from '@parikshahub/shared';
+import { config, getPrisma } from '@parikshahub/shared';
 
-const pool = getPgPool();
+const prisma = getPrisma();
 
 function percentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
@@ -50,14 +50,16 @@ async function runStage(candidateIds: string[], concurrency: number, totalReques
 }
 
 async function main() {
-  const res = await pool.query<{ candidate_id: string }>(
-    `SELECT DISTINCT candidate_id FROM read_svc.result_views LIMIT 50`
-  );
-  if ((res.rowCount ?? 0) === 0) {
-    console.error('No published results found in read_svc.result_views. Run `npm run scenario` first.');
+  const rows = await prisma.resultView.findMany({
+    distinct: ['candidateId'],
+    select: { candidateId: true },
+    take: 50,
+  });
+  if (rows.length === 0) {
+    console.error('No published results found in read_svc.result_views. Run `pnpm scenario` first.');
     process.exit(1);
   }
-  const candidateIds = res.rows.map((r) => r.candidate_id);
+  const candidateIds = rows.map((r) => r.candidateId);
 
   console.log(`=== ParikshaHub Scaled-Down Result Lookup Load Test (${candidateIds.length} distinct candidates) ===`);
   const stages = [
@@ -71,7 +73,7 @@ async function main() {
     const result = await runStage(candidateIds, s.concurrency, s.total);
     console.log(JSON.stringify(result));
   }
-  await pool.end();
+  await prisma.$disconnect();
 }
 
 main().catch((err) => {

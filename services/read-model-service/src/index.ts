@@ -3,7 +3,8 @@ import cors from 'cors';
 import {
   correlationMiddleware,
   createLogger,
-  getPgPool,
+  getPrisma,
+  Prisma,
   getRedis,
   getVirtualNow,
   startStreamConsumer,
@@ -15,7 +16,7 @@ import {
 const SERVICE_NAME = 'read-model-service';
 const PORT = Number(process.env.PORT || 4005);
 const logger = createLogger(SERVICE_NAME);
-const pool = getPgPool();
+const prisma = getPrisma();
 const redis = getRedis();
 
 const app = express();
@@ -36,14 +37,12 @@ app.get('/health', (_req, res) => {
 
 app.get('/publication-status', async (_req, res) => {
   const now = await getVirtualNow();
-  const meta = await pool.query<{ latest_revision: number; publish_at: Date | null }>(
-    `SELECT latest_revision, publish_at FROM read_svc.publication_meta WHERE id = 1`
-  );
-  const publishAt = meta.rows[0]?.publish_at || null;
+  const meta = await prisma.publicationMeta.findUnique({ where: { id: 1 } });
+  const publishAt = meta?.publishAt || null;
   const published = Boolean(publishAt && now.getTime() >= publishAt.getTime());
   res.json({
     published,
-    latestRevision: meta.rows[0]?.latest_revision || 0,
+    latestRevision: meta?.latestRevision || 0,
     publishAt: publishAt ? publishAt.toISOString() : null,
     virtualNow: now.toISOString(),
   });
@@ -60,11 +59,11 @@ app.get('/admit-cards/:candidateId', async (req, res) => {
     return res.json(JSON.parse(cached));
   }
 
-  const row = await pool.query(`SELECT * FROM read_svc.admit_card_views WHERE candidate_id = $1`, [candidateId]);
-  if (row.rowCount === 0) return res.status(404).json({ error: 'Admit card record not found' });
+  const view = await prisma.admitCardView.findUnique({ where: { candidateId } });
+  if (!view) return res.status(404).json({ error: 'Admit card record not found' });
 
-  await redis.set(`read:admit:${candidateId}`, JSON.stringify(row.rows[0]), 'EX', 60);
-  res.json(row.rows[0]);
+  await redis.set(`read:admit:${candidateId}`, JSON.stringify(view), 'EX', 60);
+  res.json(view);
 });
 
 app.get('/admit-cards/:candidateId/download', async (req, res) => {
@@ -72,15 +71,15 @@ app.get('/admit-cards/:candidateId/download', async (req, res) => {
   if (!checkCandidateAccess(req, candidateId)) {
     return res.status(403).json({ error: 'Forbidden' });
   }
-  const row = await pool.query<{ status: string; pdf_s3_key: string | null }>(
-    `SELECT status, pdf_s3_key FROM read_svc.admit_card_views WHERE candidate_id = $1`,
-    [candidateId]
-  );
-  if (row.rowCount === 0) return res.status(404).json({ error: 'Not found' });
-  if (row.rows[0].status !== 'VALID' || !row.rows[0].pdf_s3_key) {
-    return res.status(202).json({ status: row.rows[0].status, message: 'Admit card not ready yet' });
+  const view = await prisma.admitCardView.findUnique({
+    where: { candidateId },
+    select: { status: true, pdfS3Key: true },
+  });
+  if (!view) return res.status(404).json({ error: 'Not found' });
+  if (view.status !== 'VALID' || !view.pdfS3Key) {
+    return res.status(202).json({ status: view.status, message: 'Admit card not ready yet' });
   }
-  const buf = await getObjectBuffer(row.rows[0].pdf_s3_key);
+  const buf = await getObjectBuffer(view.pdfS3Key);
   res.setHeader('Content-Type', 'application/pdf');
   res.send(buf);
 });
@@ -91,16 +90,15 @@ app.get('/qr/:token', async (req, res) => {
   if (cached) {
     return res.json(JSON.parse(cached));
   }
-  const row = await pool.query(`SELECT * FROM read_svc.qr_registry WHERE qr_token = $1`, [token]);
-  if (row.rowCount === 0) {
+  const item = await prisma.qrRegistry.findUnique({ where: { qrToken: token } });
+  if (!item) {
     return res.status(404).json({ valid: false, reason: 'QR_NOT_FOUND' });
   }
-  const item = row.rows[0];
   const resp = {
-    valid: item.is_valid,
+    valid: item.isValid,
     type: item.type,
-    candidateId: item.candidate_id,
-    invalidReason: item.invalid_reason,
+    candidateId: item.candidateId,
+    invalidReason: item.invalidReason,
     metadata: item.metadata,
   };
   await redis.set(`read:qr:${token}`, JSON.stringify(resp), 'EX', 60);
@@ -115,14 +113,11 @@ app.get('/results/:candidateId', async (req, res) => {
 
   const now = await getVirtualNow();
 
-  // Check publication gate from Redis first, fallback to DB
   let publishAtIso = await redis.get('read:publish_at');
   if (!publishAtIso) {
-    const meta = await pool.query<{ publish_at: Date | null }>(
-      `SELECT publish_at FROM read_svc.publication_meta WHERE id = 1`
-    );
-    if (meta.rows[0]?.publish_at) {
-      publishAtIso = meta.rows[0].publish_at.toISOString();
+    const meta = await prisma.publicationMeta.findUnique({ where: { id: 1 } });
+    if (meta?.publishAt) {
+      publishAtIso = meta.publishAt.toISOString();
       await redis.set('read:publish_at', publishAtIso, 'EX', 30);
     }
   }
@@ -141,18 +136,18 @@ app.get('/results/:candidateId', async (req, res) => {
     return res.json(JSON.parse(cached));
   }
 
-  const rows = await pool.query(
-    `SELECT * FROM read_svc.result_views WHERE candidate_id = $1 ORDER BY revision_number DESC`,
-    [candidateId]
-  );
-  if (rows.rowCount === 0) {
+  const revisions = await prisma.resultView.findMany({
+    where: { candidateId },
+    orderBy: { revisionNumber: 'desc' },
+  });
+  if (revisions.length === 0) {
     return res.status(404).json({ error: 'Result not found' });
   }
 
   const payload = {
     candidateId,
-    latest: rows.rows[0],
-    revisions: rows.rows,
+    latest: revisions[0],
+    revisions,
   };
   await redis.set(cacheKey, JSON.stringify(payload), 'EX', 120);
   res.json(payload);
@@ -160,26 +155,33 @@ app.get('/results/:candidateId', async (req, res) => {
 
 app.get('/merit', async (_req, res) => {
   const now = await getVirtualNow();
-  const meta = await pool.query<{ latest_revision: number; publish_at: Date | null }>(
-    `SELECT latest_revision, publish_at FROM read_svc.publication_meta WHERE id = 1`
-  );
-  const publishAt = meta.rows[0]?.publish_at;
+  const meta = await prisma.publicationMeta.findUnique({ where: { id: 1 } });
+  const publishAt = meta?.publishAt;
   if (!publishAt || now.getTime() < publishAt.getTime()) {
     return res.status(403).json({ error: 'Merit list not published yet' });
   }
-  const rows = await pool.query(
-    `SELECT candidate_id, roll_number, candidate_name, rank, normalised_marks, wrong_count, department_id, post_name, selection_status, revision_number
-     FROM read_svc.result_views
-     WHERE revision_number = $1
-     ORDER BY rank ASC
-     LIMIT 200`,
-    [meta.rows[0].latest_revision]
-  );
-  res.json({ revisionNumber: meta.rows[0].latest_revision, meritList: rows.rows });
+  const meritList = await prisma.resultView.findMany({
+    where: { revisionNumber: meta.latestRevision },
+    orderBy: { rank: 'asc' },
+    take: 200,
+    select: {
+      candidateId: true,
+      rollNumber: true,
+      candidateName: true,
+      rank: true,
+      normalisedMarks: true,
+      wrongCount: true,
+      departmentId: true,
+      postName: true,
+      selectionStatus: true,
+      revisionNumber: true,
+    },
+  });
+  res.json({ revisionNumber: meta.latestRevision, meritList });
 });
 
 async function handleDomainEvent(envelope: EventEnvelope) {
-  await withIdempotentEvent('read_svc', envelope.eventId, SERVICE_NAME, async (client) => {
+  await withIdempotentEvent('read_svc', envelope.eventId, SERVICE_NAME, async (tx) => {
     if (envelope.eventType === 'CandidateRegistered') {
       const p = envelope.payload as {
         candidateId: string;
@@ -187,12 +189,18 @@ async function handleDomainEvent(envelope: EventEnvelope) {
         name: string;
         photoKey: string;
       };
-      await client.query(
-        `INSERT INTO read_svc.admit_card_views (candidate_id, roll_number, candidate_name, photo_key, status)
-         VALUES ($1, $2, $3, $4, 'REGISTERED')
-         ON CONFLICT (candidate_id) DO NOTHING`,
-        [p.candidateId, p.rollNumber, p.name, p.photoKey]
-      );
+      await tx.admitCardView.createMany({
+        data: [
+          {
+            candidateId: p.candidateId,
+            rollNumber: p.rollNumber,
+            candidateName: p.name,
+            photoKey: p.photoKey,
+            status: 'REGISTERED',
+          },
+        ],
+        skipDuplicates: true,
+      });
       await redis.del(`read:admit:${p.candidateId}`);
     } else if (envelope.eventType === 'CandidateAllocated') {
       const p = envelope.payload as {
@@ -201,24 +209,30 @@ async function handleDomainEvent(envelope: EventEnvelope) {
         shiftId: string;
         seatNumber: number;
       };
-      await client.query(
-        `UPDATE read_svc.admit_card_views
-         SET status = CASE WHEN status = 'VALID' THEN status ELSE 'ALLOCATED' END,
-             centre_id = $1, shift_id = $2, seat_number = $3, updated_at = NOW()
-         WHERE candidate_id = $4`,
-        [p.centreId, p.shiftId, p.seatNumber, p.candidateId]
-      );
+      const existing = await tx.admitCardView.findUnique({ where: { candidateId: p.candidateId } });
+      if (existing) {
+        await tx.admitCardView.update({
+          where: { candidateId: p.candidateId },
+          data: {
+            status: existing.status === 'VALID' ? existing.status : 'ALLOCATED',
+            centreId: p.centreId,
+            shiftId: p.shiftId,
+            seatNumber: p.seatNumber,
+            updatedAt: new Date(),
+          },
+        });
+      }
       await redis.del(`read:admit:${p.candidateId}`);
     } else if (envelope.eventType === 'AdmitCardInvalidated') {
       const p = envelope.payload as { candidateId: string; qrToken: string; reason: string };
-      await client.query(
-        `UPDATE read_svc.qr_registry SET is_valid = FALSE, invalid_reason = $1, updated_at = NOW() WHERE qr_token = $2`,
-        [p.reason, p.qrToken]
-      );
-      await client.query(
-        `UPDATE read_svc.admit_card_views SET status = 'REGENERATING', updated_at = NOW() WHERE candidate_id = $1`,
-        [p.candidateId]
-      );
+      await tx.qrRegistry.updateMany({
+        where: { qrToken: p.qrToken },
+        data: { isValid: false, invalidReason: p.reason, updatedAt: new Date() },
+      });
+      await tx.admitCardView.updateMany({
+        where: { candidateId: p.candidateId },
+        data: { status: 'REGENERATING', updatedAt: new Date() },
+      });
       await redis.del(`read:qr:${p.qrToken}`, `read:admit:${p.candidateId}`);
     } else if (envelope.eventType === 'AdmitCardGenerated') {
       const p = envelope.payload as {
@@ -233,50 +247,60 @@ async function handleDomainEvent(envelope: EventEnvelope) {
         pdfS3Key: string;
         version: number;
       };
-      await client.query(
-        `INSERT INTO read_svc.admit_card_views (
-           candidate_id, roll_number, candidate_name, photo_key, status,
-           centre_id, shift_id, seat_number, qr_token, pdf_s3_key, version, updated_at
-         ) VALUES ($1,$2,$3,$4,'VALID',$5,$6,$7,$8,$9,$10,NOW())
-         ON CONFLICT (candidate_id) DO UPDATE SET
-           photo_key = EXCLUDED.photo_key,
-           status = 'VALID',
-           centre_id = EXCLUDED.centre_id,
-           shift_id = EXCLUDED.shift_id,
-           seat_number = EXCLUDED.seat_number,
-           qr_token = EXCLUDED.qr_token,
-           pdf_s3_key = EXCLUDED.pdf_s3_key,
-           version = EXCLUDED.version,
-           updated_at = NOW()`,
-        [
-          p.candidateId,
-          p.rollNumber,
-          p.candidateName,
-          p.photoKey,
-          p.centreId,
-          p.shiftId,
-          p.seatNumber,
-          p.qrToken,
-          p.pdfS3Key,
-          p.version,
-        ]
-      );
-      await client.query(
-        `INSERT INTO read_svc.qr_registry (qr_token, candidate_id, type, is_valid, metadata)
-         VALUES ($1, $2, 'ADMIT_CARD', TRUE, $3)
-         ON CONFLICT (qr_token) DO UPDATE SET is_valid = TRUE, metadata = EXCLUDED.metadata, updated_at = NOW()`,
-        [
-          p.qrToken,
-          p.candidateId,
-          JSON.stringify({
+      await tx.admitCardView.upsert({
+        where: { candidateId: p.candidateId },
+        update: {
+          photoKey: p.photoKey,
+          status: 'VALID',
+          centreId: p.centreId,
+          shiftId: p.shiftId,
+          seatNumber: p.seatNumber,
+          qrToken: p.qrToken,
+          pdfS3Key: p.pdfS3Key,
+          version: p.version,
+          updatedAt: new Date(),
+        },
+        create: {
+          candidateId: p.candidateId,
+          rollNumber: p.rollNumber,
+          candidateName: p.candidateName,
+          photoKey: p.photoKey,
+          status: 'VALID',
+          centreId: p.centreId,
+          shiftId: p.shiftId,
+          seatNumber: p.seatNumber,
+          qrToken: p.qrToken,
+          pdfS3Key: p.pdfS3Key,
+          version: p.version,
+        },
+      });
+      await tx.qrRegistry.upsert({
+        where: { qrToken: p.qrToken },
+        update: {
+          isValid: true,
+          metadata: {
             rollNumber: p.rollNumber,
             centreId: p.centreId,
             shiftId: p.shiftId,
             seatNumber: p.seatNumber,
             version: p.version,
-          }),
-        ]
-      );
+          },
+          updatedAt: new Date(),
+        },
+        create: {
+          qrToken: p.qrToken,
+          candidateId: p.candidateId,
+          type: 'ADMIT_CARD',
+          isValid: true,
+          metadata: {
+            rollNumber: p.rollNumber,
+            centreId: p.centreId,
+            shiftId: p.shiftId,
+            seatNumber: p.seatNumber,
+            version: p.version,
+          },
+        },
+      });
       await redis.del(`read:admit:${p.candidateId}`, `read:qr:${p.qrToken}`);
     } else if (envelope.eventType === 'ResultPublished') {
       const p = envelope.payload as {
@@ -299,46 +323,50 @@ async function handleDomainEvent(envelope: EventEnvelope) {
         selectionStatus: string;
         publishAt: string;
       };
-      await client.query(
-        `INSERT INTO read_svc.result_views (
-           candidate_id, revision_number, roll_number, candidate_name, shift_id,
-           raw_marks, normalised_marks, rank, wrong_count, answer_key_version,
-           normalisation_version, reason, score_trace, department_id, post_name, selection_status, publish_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-         ON CONFLICT (candidate_id, revision_number) DO UPDATE SET
-           normalised_marks = EXCLUDED.normalised_marks,
-           rank = EXCLUDED.rank,
-           reason = EXCLUDED.reason,
-           publish_at = EXCLUDED.publish_at`,
-        [
-          p.candidateId,
-          p.revisionNumber,
-          p.rollNumber,
-          p.candidateName,
-          p.shiftId,
-          p.rawMarks,
-          p.normalisedMarks,
-          p.rank,
-          p.wrongCount,
-          p.answerKeyVersion,
-          p.normalisationVersion,
-          p.revisionReason || p.reason || 'Published',
-          JSON.stringify(p.scoreTrace || {}),
-          p.departmentId,
-          p.postName,
-          p.selectionStatus,
-          p.publishAt,
-        ]
-      );
-      await client.query(
-        `INSERT INTO read_svc.publication_meta (id, latest_revision, publish_at, updated_at)
-         VALUES (1, $1, $2, NOW())
-         ON CONFLICT (id) DO UPDATE SET
-           latest_revision = GREATEST(read_svc.publication_meta.latest_revision, EXCLUDED.latest_revision),
-           publish_at = EXCLUDED.publish_at,
-           updated_at = NOW()`,
-        [p.revisionNumber, p.publishAt]
-      );
+      const pubDate = new Date(p.publishAt);
+      const reason = p.revisionReason || p.reason || 'Published';
+      await tx.resultView.upsert({
+        where: { candidateId_revisionNumber: { candidateId: p.candidateId, revisionNumber: p.revisionNumber } },
+        update: {
+          normalisedMarks: p.normalisedMarks,
+          rank: p.rank,
+          reason,
+          publishAt: pubDate,
+        },
+        create: {
+          candidateId: p.candidateId,
+          revisionNumber: p.revisionNumber,
+          rollNumber: p.rollNumber,
+          candidateName: p.candidateName,
+          shiftId: p.shiftId,
+          rawMarks: p.rawMarks,
+          normalisedMarks: p.normalisedMarks,
+          rank: p.rank,
+          wrongCount: p.wrongCount,
+          answerKeyVersion: p.answerKeyVersion,
+          normalisationVersion: p.normalisationVersion,
+          reason,
+          scoreTrace: (p.scoreTrace || {}) as Prisma.InputJsonValue,
+          departmentId: p.departmentId,
+          postName: p.postName,
+          selectionStatus: p.selectionStatus,
+          publishAt: pubDate,
+        },
+      });
+      const existingMeta = await tx.publicationMeta.findUnique({ where: { id: 1 } });
+      await tx.publicationMeta.upsert({
+        where: { id: 1 },
+        update: {
+          latestRevision: Math.max(existingMeta?.latestRevision || 0, p.revisionNumber),
+          publishAt: pubDate,
+          updatedAt: new Date(),
+        },
+        create: {
+          id: 1,
+          latestRevision: p.revisionNumber,
+          publishAt: pubDate,
+        },
+      });
       await redis.set('read:publish_at', p.publishAt, 'EX', 60);
       await redis.del(`read:result:${p.candidateId}`);
     }
